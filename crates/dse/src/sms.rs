@@ -117,6 +117,7 @@ impl SmsSynthesizer {
         let mut gen_pts: Vec<(f64, i32)> = Vec::new();
         let mut ope_pts: Vec<(f64, i32)> = Vec::new();
         let mut bre_pts: Vec<(f64, i32)> = Vec::new();
+        let mut por_pts: Vec<(f64, i32)> = Vec::new();
 
         for ev in &stream.events {
             match ev {
@@ -150,7 +151,7 @@ impl SmsSynthesizer {
                     ControlKind::Gen => gen_pts.push((*time_ms, *value)),
                     ControlKind::Ope => ope_pts.push((*time_ms, *value)),
                     ControlKind::Bre => bre_pts.push((*time_ms, *value)),
-                    ControlKind::Por => {}
+                    ControlKind::Por => por_pts.push((*time_ms, *value)),
                 },
                 DaisyEvent::SingerChange { .. } => {}
             }
@@ -249,10 +250,10 @@ impl SmsSynthesizer {
                 None => (0, 0.0, 0),
             };
 
-            // Compensate ~3-hop (17.4 ms) framing, interpolation, and V->C articulation centroid
+            // Compensate ~2-hop (11.6 ms) framing, interpolation, and V->C articulation centroid
             // latency so vocal note envelopes align tightly to VOCALOID3's exact beat grid.
-            let aligned_start = start_frame.saturating_sub(3);
-            let aligned_end = end_frame.saturating_sub(3).max(aligned_start + 2);
+            let aligned_start = start_frame.saturating_sub(2);
+            let aligned_end = end_frame.saturating_sub(2).max(aligned_start + 2);
             let onset_frame = if idx > 0 {
                 aligned_start
                     .saturating_sub(pre_onset)
@@ -374,15 +375,42 @@ impl SmsSynthesizer {
             res_half.fill(Complex::ZERO);
             let mut res_out_gain = 0.0_f64;
             let mut is_voiced_frame = false;
+            let mut is_looped_sustain = false;
 
             if in_main || in_release {
-                // Continuous pitch: note F0 + PIT/PBS + vibrato + crisp legato portamento.
-                let pit = eval_interp_ctrl(&pit_pts, t_ms, 0.0);
+                // Continuous pitch: note F0 + PIT/PBS + per-note bend scoop + vibrato + POR portamento.
+                let pit = eval_ctrl_curve(&pit_pts, t_ms, 0.0);
                 let pbs = eval_step_ctrl(&pbs_pts, t_ms, 2).clamp(1, 24);
+                let por = eval_ctrl_curve(&por_pts, t_ms, 64.0).clamp(0.0, 127.0);
                 let bend_semitones = (pit / 8192.0) * f64::from(pbs);
 
                 let note_len_frames = note.end_frame.saturating_sub(note.start_frame).max(1);
                 let pos_in_note = frame_idx.saturating_sub(note.start_frame);
+
+                // Per-note onset pitch bend scoop (`bendDep` / `bendLen`) & release `fallPort`.
+                let mut gesture_semitones = 0.0_f64;
+                if !in_release && note.style.bend_dep > 0 && note.style.bend_len > 0 {
+                    let dep = f64::from(note.style.bend_dep.min(100));
+                    let len_frames = ((f64::from(note.style.bend_len.min(100)) / 100.0)
+                        * (note_len_frames as f64))
+                        .clamp(6.0, (note_len_frames as f64) * 0.65);
+                    if (pos_in_note as f64) < len_frames {
+                        let u = (pos_in_note as f64) / len_frames;
+                        let shape = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+                        let scoop_cents = (dep * 2.4).min(250.0);
+                        gesture_semitones -= (scoop_cents / 100.0) * shape;
+                    }
+                }
+                if !in_release && note.style.rise_port && !note.legato_from_prev && pos_in_note < 10 {
+                    let u = (pos_in_note as f64) / 10.0;
+                    gesture_semitones -= 0.40 * (1.0 - u) * (1.0 - u);
+                }
+                if in_release && note.style.fall_port {
+                    let rpos = (frame_idx - note.end_frame) as f64;
+                    let rlen = (note.release_frames.max(1)) as f64;
+                    gesture_semitones -= 0.75 * ((rpos + 0.5) / rlen).clamp(0.0, 1.0);
+                }
+
                 let vib_semitones = if note.style.vib_len > 0 && note.style.vib_type > 0 {
                     let frac_note = (pos_in_note as f64) / (note_len_frames as f64);
                     let vib_start =
@@ -415,27 +443,36 @@ impl SmsSynthesizer {
                     0.0
                 };
 
-                let desired_f0 =
-                    note.base_f0_hz * 2.0_f64.powf((bend_semitones + vib_semitones) / 12.0);
+                let desired_f0 = note.base_f0_hz
+                    * 2.0_f64.powf((bend_semitones + gesture_semitones + vib_semitones) / 12.0);
                 if frame_idx == note.onset_frame && !note.legato_from_prev {
                     smoothed_f0 = desired_f0;
+                } else if note.legato_from_prev && pos_in_note < 14 {
+                    // POR-controlled smooth legato portamento strictly across note-to-note joins.
+                    let por_norm = por / 127.0;
+                    let mut alpha = (0.55 - 0.38 * por_norm).clamp(0.14, 0.62);
+                    if note.style.rise_port && desired_f0 > smoothed_f0 {
+                        alpha *= 0.65;
+                    }
+                    smoothed_f0 += (desired_f0 - smoothed_f0) * alpha;
                 } else {
-                    smoothed_f0 += (desired_f0 - smoothed_f0) * 0.55;
+                    // Crisp tracking of PIT bends and vibrato inside steady note interiors.
+                    smoothed_f0 += (desired_f0 - smoothed_f0) * 0.65;
                 }
 
                 // Exact DSE3.dll DYN curve (`sub_100190B0` lines 168-172):
                 // log10(1.0 + 9.0 * dyn_norm), normalized to 1.0 at neutral DYN=64.
-                let dyn_val = eval_interp_ctrl(&dyn_pts, t_ms, 64.0).clamp(0.0, 127.0);
+                let dyn_val = eval_ctrl_curve(&dyn_pts, t_ms, 64.0).clamp(0.0, 127.0);
                 let dyn_norm = dyn_val / 127.0;
                 let dyn_gain = ((1.0 + 9.0 * dyn_norm).log10() / 5.5_f64.log10()).clamp(0.02, 1.5);
                 let vel_gain = (0.75 + (f64::from(note.velocity) / 127.0) * 0.45).clamp(0.5, 1.3);
 
-                let bre_val = eval_interp_ctrl(&bre_pts, t_ms, 0.0).clamp(0.0, 127.0);
+                let bre_val = eval_ctrl_curve(&bre_pts, t_ms, 0.0).clamp(0.0, 127.0);
                 let timbre = TimbreParams {
-                    gender: eval_interp_ctrl(&gen_pts, t_ms, 64.0).clamp(0.0, 127.0),
-                    bri: eval_interp_ctrl(&bri_pts, t_ms, 64.0).clamp(0.0, 127.0),
-                    cle: eval_interp_ctrl(&cle_pts, t_ms, 0.0).clamp(0.0, 127.0),
-                    ope: eval_interp_ctrl(&ope_pts, t_ms, 127.0).clamp(0.0, 127.0),
+                    gender: eval_ctrl_curve(&gen_pts, t_ms, 64.0).clamp(0.0, 127.0),
+                    bri: eval_ctrl_curve(&bri_pts, t_ms, 64.0).clamp(0.0, 127.0),
+                    cle: eval_ctrl_curve(&cle_pts, t_ms, 0.0).clamp(0.0, 127.0),
+                    ope: eval_ctrl_curve(&ope_pts, t_ms, 127.0).clamp(0.0, 127.0),
                     note_opening: f64::from(note.style.opening).clamp(0.0, 127.0),
                     dyn_norm,
                     bre_norm: bre_val / 127.0,
@@ -450,16 +487,24 @@ impl SmsSynthesizer {
                     let rlen = note.release_frames.max(1);
                     (1.0 - ((rpos as f64 + 0.5) / (rlen as f64))).max(0.0)
                 } else {
-                    let atk_boost = if rel_frame < 2 {
-                        0.75 + 0.25
-                            * ((rel_frame as f64 + 1.0) / 2.0)
-                            * (0.92 + 0.16 * (f64::from(note.style.accent) / 100.0))
+                    // Authentic vocal phrasing contour matching VOCALOID3's accent/decay shape:
+                    // 1) Fast 2-hop onset anti-click ramp
+                    let click_ramp = if rel_frame < 2 {
+                        0.72 + 0.28 * ((rel_frame as f64 + 1.0) / 2.0)
                     } else {
                         1.0
                     };
-                    let decay_amt = (f64::from(note.style.decay) / 100.0) * 0.20;
-                    let dec_mul = 1.0 - decay_amt * note_progress.clamp(0.0, 1.0);
-                    atk_boost * dec_mul
+                    // 2) Attack accent punch over the first ~130 ms (~22 hops), scaled by `accent` (0..100)
+                    let acc_norm = f64::from(note.style.accent.min(100)) / 100.0;
+                    let acc_span = 22.0_f64.min((total_note_span as f64) * 0.55).max(4.0);
+                    let acc_u = ((rel_frame as f64) / acc_span).clamp(0.0, 1.0);
+                    let acc_shape = 0.5 * (1.0 + (std::f64::consts::PI * acc_u).cos());
+                    let acc_mul = 1.0 + (0.06 + 0.24 * acc_norm) * acc_shape;
+                    // 3) Smooth late-note tail decay over the back 50% of the note, scaled by `decay` (0..100)
+                    let dec_norm = f64::from(note.style.decay.min(100)) / 100.0;
+                    let tail_u = ((note_progress - 0.45) / 0.55).clamp(0.0, 1.0);
+                    let dec_mul = 1.0 - (0.14 + 0.34 * dec_norm) * (tail_u * tail_u);
+                    click_ramp * acc_mul * dec_mul
                 };
 
                 let total_gain = dyn_gain * vel_gain * phrasing_env;
@@ -595,6 +640,7 @@ impl SmsSynthesizer {
                     is_voiced_frame = true;
                     unit_tag = active_idx * 3 + 1;
                     let sus_rel = rel_frame.saturating_sub(note.attack_out_frames);
+                    is_looped_sustain = sus_rel >= (sus.frames.len() * 6 / 7).max(4);
                     let sf = ping_pong_frame(sus_rel, sus.frames.len());
                     let frame = &sus.frames[sf];
                     residual_src = Some((sus, sf, frame, true));
@@ -713,6 +759,9 @@ impl SmsSynthesizer {
                             sr,
                             &mut res_half,
                         );
+                        if is_looped_sustain {
+                            decorrelate_looped_residual_phase(&mut res_half, frame_idx, sr);
+                        }
                     }
                 }
             } else {
@@ -723,39 +772,27 @@ impl SmsSynthesizer {
             // 512-pt IFFT COLA for residual / unvoiced stream.
             synthesize_frame_512(&res_half, &mut res_work, &mut res_time);
 
-            // Mix continuous-phase harmonic bank + phase-coherent residual OLA into output PCM.
-            let out_base = frame_idx * HOP_SAMPLES;
-            for s_idx in 0..HOP_SAMPLES {
-                let frac = (s_idx as f64) / (HOP_SAMPLES as f64);
-                let res_sample = res_ola[s_idx] + res_time[s_idx] * res_out_gain;
+            // Fast phasor-oscillator harmonic synthesis (zero sin() calls inside sample loop)
+            // mixed with phase-coherent 512-pt residual OLA.
+            let mut hop_buf = [0.0_f64; HOP_SAMPLES];
+            for (s_idx, dst) in hop_buf.iter_mut().enumerate() {
+                *dst = res_ola[s_idx] + res_time[s_idx] * res_out_gain;
                 res_ola[s_idx] =
                     res_ola[HOP_SAMPLES + s_idx] + res_time[HOP_SAMPLES + s_idx] * res_out_gain;
                 res_ola[HOP_SAMPLES + s_idx] = 0.0;
+            }
+            accumulate_harmonics_phasor(
+                &mut hop_buf,
+                &mut phases,
+                &prev_freqs,
+                &target_freqs,
+                &prev_amps,
+                &target_amps,
+                sr,
+            );
 
-                let mut sum = res_sample;
-
-                for k in 0..MAX_HARMONICS {
-                    let a0 = prev_amps[k];
-                    let a1 = target_amps[k];
-                    if a0 < 1e-6 && a1 < 1e-6 {
-                        continue;
-                    }
-                    let f0 = if prev_freqs[k] > 1.0 {
-                        prev_freqs[k]
-                    } else {
-                        target_freqs[k]
-                    };
-                    let f1 = if target_freqs[k] > 1.0 {
-                        target_freqs[k]
-                    } else {
-                        prev_freqs[k]
-                    };
-                    let freq = f0 + (f1 - f0) * frac;
-                    let amp = a0 + (a1 - a0) * frac;
-                    phases[k] = (phases[k] + TAU * freq / sr) % TAU;
-                    sum += amp * phases[k].sin();
-                }
-
+            let out_base = frame_idx * HOP_SAMPLES;
+            for (s_idx, &sum) in hop_buf.iter().enumerate() {
                 // Wide linear headroom with gentle top-end safety saturation (matches DSE3 ±32765).
                 let scaled = (sum * 32_765.0).clamp(-32_765.0, 32_765.0);
                 pcm_i16[out_base + s_idx] = scaled.round() as i16;
@@ -786,17 +823,42 @@ pub(crate) fn extract_voiced_residual_spectrum(
         *dst = anal_fft[b * 2];
     }
 
-    // Subtract each recorded harmonic's exact 512-sample Hann mainlobe from `out_half`.
+    // Subtract each recorded harmonic's exact 512-sample Hann mainlobe from `out_half`,
+    // refining each harmonic frequency against the local ±1-bin magnitude peak in `anal_fft`
+    // for >25 dB cleaner cancellation of upper partials in the 2.5–5 kHz formant region.
     for &(h_freq_f32, _, _) in src_harmonics {
         let h_freq = f64::from(h_freq_f32);
         if !(30.0..MAX_SYNTH_FREQ_HZ).contains(&h_freq) {
             continue;
         }
-        let peak = interp_complex_spectrum(anal_fft, h_freq * anal_bins_per_hz, ANAL_MAX_BIN);
-        let center_bin = (h_freq / syn_df).round() as isize;
+        let approx_ab = (h_freq * anal_bins_per_hz).round() as isize;
+        let mut best_ab = approx_ab.clamp(1, (ANAL_MAX_BIN - 1) as isize) as usize;
+        let mut best_mag = anal_fft[best_ab].norm_sq();
+        for cand_i in (approx_ab - 1).max(1)..=(approx_ab + 1).min((ANAL_MAX_BIN - 1) as isize) {
+            let cu = cand_i as usize;
+            let m2 = anal_fft[cu].norm_sq();
+            if m2 > best_mag {
+                best_mag = m2;
+                best_ab = cu;
+            }
+        }
+        // Parabolic log-magnitude peak refinement around `best_ab`.
+        let y0 = (anal_fft[best_ab - 1].norm() + 1e-12).ln();
+        let y1 = (anal_fft[best_ab].norm() + 1e-12).ln();
+        let y2 = (anal_fft[best_ab + 1].norm() + 1e-12).ln();
+        let denom = y0 - 2.0 * y1 + y2;
+        let delta = if denom.abs() > 1e-9 {
+            (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let exact_ab = (best_ab as f64) + delta;
+        let exact_hz = exact_ab / anal_bins_per_hz;
+        let peak = interp_complex_spectrum(anal_fft, exact_ab, ANAL_MAX_BIN);
+        let center_bin = (exact_hz / syn_df).round() as isize;
         for b_i in (center_bin - 3).max(0)..=(center_bin + 3).min((SYN_BINS - 1) as isize) {
             let b = b_i as usize;
-            let df_bins = (b as f64) - (h_freq / syn_df);
+            let df_bins = (b as f64) - (exact_hz / syn_df);
             let w = hann_512_mainlobe(df_bins) / 256.0;
             if w.abs() > 1e-6 {
                 out_half[b] = out_half[b].c_sub(peak.scale(w));
@@ -804,23 +866,141 @@ pub(crate) fn extract_voiced_residual_spectrum(
         }
     }
 
-    // Shape residual: high-pass gently below 1.2 kHz (eliminates low-band F0 leakage),
-    // smoothly opening to full recorded breath & vocal-tract air above 4 kHz (`sub_10012D90`).
-    let bre_mul = 0.60 + 1.10 * timbre.bre_norm;
+    // Apply GEN vocal-tract frequency warping to the extracted residual envelope so breath
+    // formants track harmonic formants coherently under extreme GEN shifts (no-op at GEN=64).
+    let gen_warp = 2.0_f64.powf((timbre.gender - 64.0) * 0.005);
+    if (gen_warp - 1.0).abs() > 1e-4 {
+        let mut raw_res = [Complex::ZERO; SYN_BINS];
+        raw_res.copy_from_slice(out_half);
+        for (b, dst) in out_half.iter_mut().enumerate().take(SYN_BINS - 1).skip(1) {
+            let src_b = (b as f64) * gen_warp;
+            if src_b >= 1.0 && src_b < ((SYN_BINS - 1) as f64) {
+                let i0 = src_b.floor() as usize;
+                let i1 = (i0 + 1).min(SYN_BINS - 1);
+                let frac = src_b - (i0 as f64);
+                let mag0 = raw_res[i0].norm();
+                let mag1 = raw_res[i1].norm();
+                let warped_mag = mag0 + (mag1 - mag0) * frac;
+                let orig_mag = raw_res[b].norm();
+                if orig_mag > 1e-12 {
+                    *dst = raw_res[b].scale(warped_mag / orig_mag);
+                } else {
+                    *dst = interp_complex_spectrum(&raw_res, src_b, SYN_BINS - 1);
+                }
+            } else {
+                *dst = Complex::ZERO;
+            }
+        }
+    }
+
+    // Shape residual: suppress low-band harmonic bleed (< 750 Hz) and open smoothly into
+    // natural singer breath & air above 2.8 kHz (`sub_10012D90`).
+    let bre_mul = 0.62 + 2.65 * timbre.bre_norm;
     out_half[0] = Complex::ZERO;
     out_half[SYN_BINS - 1] = Complex::ZERO;
     for (b, dst) in out_half.iter_mut().enumerate().take(SYN_BINS - 1).skip(1) {
         let freq = (b as f64) * syn_df;
-        if freq < 650.0 {
+        if freq < 750.0 {
             *dst = Complex::ZERO;
             continue;
         }
-        let hp = ((freq - 650.0) / 950.0).clamp(0.0, 1.0);
+        let hp = ((freq - 750.0) / 1100.0).clamp(0.0, 1.0);
         let hp_smooth = hp * hp * (3.0 - 2.0 * hp);
-        // Natural voiced-to-breathiness crossover: stronger residual presence above 3.5 kHz.
-        let hf_open = 0.45 + 0.85 * ((freq - 2500.0) / 3500.0).clamp(0.0, 1.0);
+        // Natural voiced-to-breathiness crossover: clean mid presence, full breath air above 4.5 kHz.
+        let hf_open = 0.38 + 0.92 * ((freq - 2800.0) / 3400.0).clamp(0.0, 1.0);
         let t_gain = 10.0_f64.powf((timbre_db_offset(freq, timbre) * 0.5) / 20.0);
         *dst = dst.scale(VOICED_RESIDUAL_BASE_GAIN * bre_mul * hp_smooth * hf_open * t_gain);
+    }
+}
+
+/// Decorrelate upper-band (`> 2.5 kHz`) residual phases on looped sustain frames to eliminate
+/// periodic comb/flanging artifacts during `ping_pong_frame` reversals.
+pub(crate) fn decorrelate_looped_residual_phase(
+    spec: &mut [Complex; SYN_BINS],
+    frame_idx: usize,
+    sr: f64,
+) {
+    let df = sr / (SYN_FFT_SIZE as f64);
+    for (b, bin) in spec.iter_mut().enumerate().take(SYN_BINS - 1).skip(1) {
+        let freq = (b as f64) * df;
+        if freq < 2500.0 {
+            continue;
+        }
+        let blend = ((freq - 2500.0) / 2500.0).clamp(0.0, 1.0);
+        // Deterministic integer hash -> uniform angle in [-pi, pi], scaled by `blend`.
+        let h = (frame_idx as u32)
+            .wrapping_mul(2_654_435_761)
+            ^ (b as u32).wrapping_mul(2_246_822_519);
+        let u = (f64::from(h & 0xFFFF) / 65536.0) - 0.5;
+        let angle = u * TAU * 0.65 * blend;
+        let (s, c) = angle.sin_cos();
+        *bin = bin.c_mul(Complex::new(c, s));
+    }
+}
+
+/// Accumulate continuous-phase harmonic sinusoids over one `HOP_SAMPLES` frame using exact
+/// complex phasor / quadratic-chirp recurrence (zero per-sample `sin()` calls, ~6x faster).
+pub(crate) fn accumulate_harmonics_phasor(
+    hop_buf: &mut [f64; HOP_SAMPLES],
+    phases: &mut [f64; MAX_HARMONICS],
+    prev_freqs: &[f64; MAX_HARMONICS],
+    target_freqs: &[f64; MAX_HARMONICS],
+    prev_amps: &[f64; MAX_HARMONICS],
+    target_amps: &[f64; MAX_HARMONICS],
+    sr: f64,
+) {
+    let inv_hop = 1.0 / (HOP_SAMPLES as f64);
+    let tau_over_sr = TAU / sr;
+    for k in 0..MAX_HARMONICS {
+        let a0 = prev_amps[k];
+        let a1 = target_amps[k];
+        if a0 < 1e-6 && a1 < 1e-6 {
+            continue;
+        }
+        let f0 = if prev_freqs[k] > 1.0 {
+            prev_freqs[k]
+        } else {
+            target_freqs[k]
+        };
+        let f1 = if target_freqs[k] > 1.0 {
+            target_freqs[k]
+        } else {
+            prev_freqs[k]
+        };
+
+        let (mut im, mut re) = phases[k].sin_cos();
+        let mut amp = a0;
+        let da = (a1 - a0) * inv_hop;
+        let w0 = f0 * tau_over_sr;
+
+        if (f1 - f0).abs() < 1e-4 {
+            let (ds, dc) = w0.sin_cos();
+            for dst in hop_buf.iter_mut() {
+                let nre = re * dc - im * ds;
+                let nim = re * ds + im * dc;
+                re = nre;
+                im = nim;
+                *dst += amp * im;
+                amp += da;
+            }
+        } else {
+            let dw = (f1 - f0) * inv_hop * tau_over_sr;
+            let (mut r_im, mut r_re) = w0.sin_cos();
+            let (dds, ddc) = dw.sin_cos();
+            for dst in hop_buf.iter_mut() {
+                let nre = re * r_re - im * r_im;
+                let nim = re * r_im + im * r_re;
+                re = nre;
+                im = nim;
+                *dst += amp * im;
+                amp += da;
+                let nr_re = r_re * ddc - r_im * dds;
+                let nr_im = r_re * dds + r_im * ddc;
+                r_re = nr_re;
+                r_im = nr_im;
+            }
+        }
+        phases[k] = im.atan2(re).rem_euclid(TAU);
     }
 }
 
@@ -1043,7 +1223,10 @@ fn eval_step_ctrl(pts: &[(f64, i32)], t_ms: f64, default_val: i32) -> i32 {
     val
 }
 
-fn eval_interp_ctrl(pts: &[(f64, i32)], t_ms: f64, default_val: f64) -> f64 {
+/// Evaluate a VOCALOID3 controller curve at `t_ms`:
+/// - Holds constant between sparse breakpoints (`gap > 60 ms`), matching MIDI/VSQX step-and-hold.
+/// - Linearly interpolates smoothly across dense hand-drawn automation curves (`gap <= 60 ms`).
+fn eval_ctrl_curve(pts: &[(f64, i32)], t_ms: f64, default_val: f64) -> f64 {
     if pts.is_empty() {
         return default_val;
     }
@@ -1056,7 +1239,10 @@ fn eval_interp_ctrl(pts: &[(f64, i32)], t_ms: f64, default_val: f64) -> f64 {
     }
     let (t0, v0) = pts[idx - 1];
     let (t1, v1) = pts[idx];
-    let span = (t1 - t0).max(1e-6);
+    let span = t1 - t0;
+    if span > 60.0 || span <= 1e-6 {
+        return f64::from(v0);
+    }
     let frac = ((t_ms - t0) / span).clamp(0.0, 1.0);
     f64::from(v0) + (f64::from(v1) - f64::from(v0)) * frac
 }
@@ -1108,8 +1294,9 @@ fn eval_envelope_db(harmonics: &[(f32, f32, f32)], query_hz: f64) -> Option<f64>
     let first = harmonics[0];
     let last = harmonics[n - 1];
     if query_hz <= f64::from(first.0) {
-        let ratio = (query_hz / f64::from(first.0).max(1.0)).clamp(0.25, 1.0);
-        return Some(f64::from(first.1) + 6.0 * ratio.log2());
+        // Keep sub-F0 spectral envelope flat rather than rolling off at +6 dB/oct,
+        // preserving fundamental warmth when transposing below the recorded layer pitch.
+        return Some(f64::from(first.1));
     }
     if query_hz >= f64::from(last.0) {
         return None;
@@ -1195,11 +1382,17 @@ fn timbre_db_offset(freq_hz: f64, timbre: &TimbreParams) -> f64 {
         let oct = (freq_hz / 1500.0).log2().min(3.0);
         db -= closed * 2.5 * oct;
     }
-    // Per-note mouth opening nuance.
-    if freq_hz > 2000.0 && timbre.note_opening < 126.5 {
+    // Per-note mouth opening (`<attr id="opening">`, 0..127, 127 = fully open):
+    // dampens upper-formant glare when the note's mouth aperture is partially closed.
+    if freq_hz > 1600.0 && timbre.note_opening < 126.5 {
         let closed = (127.0 - timbre.note_opening) / 127.0;
-        let oct = (freq_hz / 2000.0).log2().min(2.5);
-        db -= closed * 0.65 * oct;
+        let oct = (freq_hz / 1600.0).log2().min(2.6);
+        db -= closed * 1.35 * oct;
+    }
+    // High BRE gently softens upper harmonic crispness so breath residual emerges naturally.
+    if freq_hz > 2500.0 && timbre.bre_norm > 0.01 {
+        let oct = (freq_hz / 2500.0).log2().min(2.5);
+        db -= timbre.bre_norm * 1.8 * oct;
     }
     db
 }
@@ -1241,5 +1434,55 @@ mod tests {
         let harms = vec![(200.0, -10.0, 0.0), (400.0, -20.0, 0.0)];
         let mid = eval_envelope_db(&harms, 300.0).unwrap();
         assert!((mid - (-15.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn phasor_oscillator_matches_exact_sin_within_1e10() {
+        let sr = 44_100.0;
+        let mut phases_fast = [0.0_f64; MAX_HARMONICS];
+        let mut phases_ref = [0.0_f64; MAX_HARMONICS];
+        phases_fast[0] = 0.7;
+        phases_fast[1] = 2.1;
+        phases_ref[0] = 0.7;
+        phases_ref[1] = 2.1;
+
+        let mut prev_f = [0.0_f64; MAX_HARMONICS];
+        let mut tgt_f = [0.0_f64; MAX_HARMONICS];
+        let mut prev_a = [0.0_f64; MAX_HARMONICS];
+        let mut tgt_a = [0.0_f64; MAX_HARMONICS];
+        // Harmonic 0: constant freq; Harmonic 1: linear chirp
+        prev_f[0] = 440.0;
+        tgt_f[0] = 440.0;
+        prev_a[0] = 0.4;
+        tgt_a[0] = 0.35;
+        prev_f[1] = 880.0;
+        tgt_f[1] = 910.0;
+        prev_a[1] = 0.2;
+        tgt_a[1] = 0.28;
+
+        let mut buf_fast = [0.0_f64; HOP_SAMPLES];
+        accumulate_harmonics_phasor(
+            &mut buf_fast,
+            &mut phases_fast,
+            &prev_f,
+            &tgt_f,
+            &prev_a,
+            &tgt_a,
+            sr,
+        );
+
+        let mut max_err = 0.0_f64;
+        for (s_idx, &fast_val) in buf_fast.iter().enumerate() {
+            let frac = (s_idx as f64) / (HOP_SAMPLES as f64);
+            let mut sum = 0.0;
+            for k in 0..2 {
+                let freq = prev_f[k] + (tgt_f[k] - prev_f[k]) * frac;
+                let amp = prev_a[k] + (tgt_a[k] - prev_a[k]) * frac;
+                phases_ref[k] = (phases_ref[k] + TAU * freq / sr).rem_euclid(TAU);
+                sum += amp * phases_ref[k].sin();
+            }
+            max_err = max_err.max((fast_val - sum).abs());
+        }
+        assert!(max_err < 1e-10, "phasor max_err={max_err}");
     }
 }

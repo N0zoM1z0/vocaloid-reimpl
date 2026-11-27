@@ -14,7 +14,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 - [x] Build initial 32-bit x86 Windows C oracle (`oracle/src/oracle_probe.c`) and Python STFT comparator (`tools/dsp_diff/compare_wav.py`).
 - [x] Run batch IDA export/function inventory on `dbm3.dll`, `g2pa3_JPN.dll`, `DSCL3.dll`, and `DSE3.dll`.
 - [x] Pin exact calling conventions and parameter structs for all 24 C exports in `DSE3.dll` (see `docs/reverse-engineering/01-dse3-abi.md`, `03-dse3-synthesis-and-nrpn.md`, and `crates/dse-ffi`).
-- [x] Establish multi-song **Quantitative Judge** (`tools/dsp_diff/benchmark_suite.py` + `compare_wav.py`) measuring 7 objective acoustic metrics (Lag, EnvR, F0med, `<=50c`, V/UV F1, MCD, band-split LSD, CentroidΔ) against 4 real original VOCALOID3 dry vocal stems.
+- [x] Establish multi-song **Quantitative Judge v2** (`tools/dsp_diff/benchmark_suite.py` + `compare_wav.py`) measuring 12+ objective acoustic metrics (Lag, linear & log-dB EnvR, Dynamic Range, F0med/P90, `<=25c`/`<=50c`, V/UV F1, MCD, overall/envelope/steady/transient LSD, 6-band spectral bias, CentroidΔ, RTF throughput, CI regression gate) across **4 core tracks** and an **extended 13-track (~25 min) multi-genre dry vocal corpus**, plus a **14-check synthetic acoustic & live Windows DLL verification suite** (`tools/dsp_diff/verify_suite.py`).
 
 **Exit Gate:** Every subsequent phase has both intermediate binary dumps (`.ddi` lookups, `CDaisyMidiBuffer` bytes) and reference WAVs to diff against.
 
@@ -29,7 +29,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
   - Voice table (`vVoiceTable`): `vBS`, `vPC`, `compID`, `vVoiceName`
   - Tracks & parts (`vsTrack`, `musicalPart`/`vsPart`): notes, locked phonemes, singers, and all controller curves (`DYN`, `BRE`, `BRI`, `CLE`, `OPE`, `GEN`, `POR`, `PBS`, `PIT` / VSQ4 short codes)
   - Mixer units (`v3` pan `0..127` with `64 = center`)
-  - [x] Note styles (`accent`, `decay`, `opening`, `vibLen`, `vibType`) & vibrato depth/rate sequences (XML writer pending)
+  - [x] Note styles (`accent`, `decay`, `opening`, `bendDep`, `bendLen`, `risePort`, `fallPort`, `vibLen`, `vibType`) & vibrato depth/rate sequences (XML writer pending)
 - [x] Implement full Japanese hiragana/katakana/digraph G2P rules in `v3-g2p` wired as fallback into `v3-daisy` (oracle parity sweep against `g2pa3_JPN.dll` pending).
 
 **Exit Gate:** Parse real multi-track VSQ3/VSQ4 projects cleanly and match `g2pa3_JPN.dll` outputs on 100% of Japanese kana test vectors.
@@ -45,7 +45,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
   - `.vvd` voicebank metadata header & CompID mapping
   - `.ddi` hierarchical index tree (stationary units, articulation / diphone / triphone transitions, pitch/velocity bins, offsets into `.ddb`)
   - `.ddb` acoustic frame storage (`FRM2` sinusoidal-modeling frames & `SND ` raw PCM)
-  - [x] `expdbdir/vexp1` (`vexp1.ved`, `*.aic`) vibrato expression presets (`crates/dbm/src/exp.rs`; binary `expa2.ddi`/`ddb` templates pending)
+  - [x] `expdbdir/vexp1` (`vexp1.ved`, `*.aic`, and binary `expa2.ddi` `TMM`/`VIB`/`ENV ` curves in `crates/dbm/src/exp.rs`, inspectable via `v3-reimpl inspect-exp`)
 - [x] Implement clean-room readers in `v3-dbm` (`vvd`, `ddi`, `ddb`) and add `v3-reimpl inspect-db --tree --unit <phoneme>`.
 
 **Exit Gate:** Dump the full unit tree of a local voicebank (e.g. `IA.ddi`) to JSON and extract/plot the acoustic frames of a single stationary vowel `a` from `IA.ddb`.
@@ -80,8 +80,8 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 
 ### Stage 4C — Timbre Controls, Expression & Fidelity Convergence
 - [x] Reverse engineer `DSE3.dll` (`sub_10012D90`, `sub_10016930`, `sub_1000FB50`, `sub_1006B7E0`) and implement full `FRM2` EpR (`RESO_1`/`RESO_2`/`ENV_2`) decoding, zero-dependency radix-2 FFT + cepstral minimum-phase reconstruction, 512-pt IFFT COLA, dual pitch-layer log-Hz morphing, PCHIP cubic formant envelopes, and authentic pitch-free `SND ` stochastic residual extraction (`R = X_src - H_src`).
-- [x] Implement `DYN` (`log10(1 + 9*x)` + vocal-effort spectral tilt), `BRI`, energy-compensated `CLE`, `GEN`, `OPE`, and `BRE` controls, gated by automated 4-track Quantitative Judge benchmarks (see `docs/dsp-optimizations-and-experiments.md`).
-- [ ] Integrate binary `expa2.ddi`/`ddb` attack/release phrasing curves and `bendDep`/`bendLen`/`POR` pitch gestures to push `LSD < 12.0 dB` and `EnvR > 0.82`.
+- [x] Implement `DYN` (`log10(1 + 9*x)` + vocal-effort spectral tilt), `BRI`, energy-compensated `CLE`, `GEN` (coherent harmonic + residual vocal-tract warping), `OPE` + per-note `opening`, `BRE` (residual airiness + upper-harmonic softening), `POR`/`bendDep`/`bendLen`/`risePort`/`fallPort` pitch gestures, accent/decay phrasing envelopes, peak-refined residual harmonic subtraction, anti-looping phase decorrelation, and complex-phasor oscillator optimization, gated by automated Quantitative Judge v2 benchmarks (see `docs/dsp-optimizations-and-experiments.md`).
+- [ ] Further converge high-tempo rock F0 micro-contours (natural voicebank `FRM2` F0 inflection) and `IA` high-band spectral balance to push 4-track `LSD < 12.5 dB` and 13-track `MCD < 60 dB`.
 
 **Exit Gate:** Full song VSQX renders cleanly from CLI with intelligible, expressive vocals and tracked LSD/SNR metrics against the oracle.
 

@@ -65,6 +65,14 @@ pub struct NoteStyle {
     pub accent: u8,
     pub decay: u8,
     pub opening: u8,
+    /// Pitch bend attack scoop depth (`0..=100`, VOCALOID3 default `8`).
+    pub bend_dep: u8,
+    /// Pitch bend attack scoop length as percentage of note (`0..=100`, default `0`).
+    pub bend_len: u8,
+    /// Enable rising portamento glide into note onset (`risePort`).
+    pub rise_port: bool,
+    /// Enable falling portamento glide at note offset (`fallPort`).
+    pub fall_port: bool,
     /// Vibrato length as percentage of note duration (`0..=100`).
     pub vib_len: u8,
     /// Vibrato preset type (`0` = none, `1..=16` = VOCALOID vibrato presets).
@@ -81,6 +89,10 @@ impl Default for NoteStyle {
             accent: 50,
             decay: 50,
             opening: 127,
+            bend_dep: 8,
+            bend_len: 0,
+            rise_port: false,
+            fall_port: false,
             vib_len: 0,
             vib_type: 0,
             vib_dep: Vec::new(),

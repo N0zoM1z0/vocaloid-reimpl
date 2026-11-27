@@ -3,6 +3,7 @@
 //! `.ved` files use the same XOR `0x1a` byte obfuscation (for bytes `> 0x20`) as `.vvd` files.
 //! `.aic` files are plain-text INI definitions specifying vibrato length, depth, and rate curves.
 
+use crate::ddb::{EnvelopeCurve, parse_env_chunk};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -28,15 +29,73 @@ pub struct VibratoPreset {
     pub end_rate: u8,
 }
 
+/// Binary expression database (`expa2.ddi`) summary and extracted `ENV ` curves.
+#[derive(Debug, Clone, Default)]
+pub struct BinaryExpressionIndex {
+    pub total_bytes: usize,
+    pub timbre_model_count: usize,
+    pub vibrato_group_count: usize,
+    pub env_curves: Vec<EnvelopeCurve>,
+}
+
+impl BinaryExpressionIndex {
+    /// Load and parse a binary VOCALOID3 expression index (e.g. `vexp1/expa2.ddi`).
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, V3Error> {
+        let data = fs::read(path)?;
+        Self::parse(&data)
+    }
+
+    /// Parse binary `expa2.ddi` bytes, extracting embedded `ENV ` expression curves and chunk counts.
+    pub fn parse(data: &[u8]) -> Result<Self, V3Error> {
+        if data.len() < 24 {
+            return Err(V3Error::InvalidFormat("expa2.ddi shorter than header".into()));
+        }
+        let mut idx = Self {
+            total_bytes: data.len(),
+            timbre_model_count: 0,
+            vibrato_group_count: 0,
+            env_curves: Vec::new(),
+        };
+
+        // Scan 4CC headers cleanly to count `TMM ` / `VIB ` blocks and decode all `ENV ` curves.
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            match &data[pos..pos + 4] {
+                b"TMM " => {
+                    idx.timbre_model_count += 1;
+                    pos += 4;
+                }
+                b"VIB " => {
+                    idx.vibrato_group_count += 1;
+                    pos += 4;
+                }
+                b"ENV " => {
+                    if let Ok((curve, next_pos)) = parse_env_chunk(data, pos) {
+                        idx.env_curves.push(curve);
+                        pos = next_pos.max(pos + 4);
+                    } else {
+                        pos += 4;
+                    }
+                }
+                _ => {
+                    pos += 1;
+                }
+            }
+        }
+        Ok(idx)
+    }
+}
+
 /// Catalog of parsed expression presets from an `expdbdir` directory.
 #[derive(Debug, Clone, Default)]
 pub struct ExpressionCatalog {
     pub exp_db_name: String,
     pub vibratos: HashMap<u8, VibratoPreset>,
+    pub binary_index: Option<BinaryExpressionIndex>,
 }
 
 impl ExpressionCatalog {
-    /// Load `vexp1.ved` and its sibling `vexp1/*.aic` files from an `expdbdir` root directory.
+    /// Load `vexp1.ved`, sibling `vexp1/*.aic` presets, and `vexp1/expa2.ddi` from `expdbdir`.
     pub fn load_from_expdbdir(expdb_dir: impl AsRef<Path>) -> Result<Self, V3Error> {
         let root = expdb_dir.as_ref();
         let ved_path = root.join("vexp1.ved");
@@ -51,6 +110,12 @@ impl ExpressionCatalog {
             if let Ok(aic_text) = fs::read_to_string(&aic_path) {
                 apply_aic_text(preset, &aic_text);
             }
+        }
+        let expa2_ddi = sub.join("expa2.ddi");
+        if expa2_ddi.exists()
+            && let Ok(bin_idx) = BinaryExpressionIndex::from_file(&expa2_ddi)
+        {
+            catalog.binary_index = Some(bin_idx);
         }
         Ok(catalog)
     }
@@ -195,5 +260,30 @@ mod tests {
         assert_eq!(p5.end_depth, 42);
         assert_eq!(p5.start_rate, 60);
         assert_eq!(p5.end_rate, 52);
+    }
+
+    #[test]
+    fn parses_synthetic_binary_expression_index() {
+        let mut buf = vec![0u8; 8];
+        buf.extend_from_slice(b"ARR ");
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"TMM ");
+        buf.extend_from_slice(b"VIB ");
+        // Synthetic ENV chunk with 2 raw f32 points (0.0 -> 0.5, 1.0 -> 1.0)
+        buf.extend_from_slice(b"ENV ");
+        buf.extend_from_slice(&36u32.to_le_bytes()); // chunk_size = 28 + 8
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags = raw y-only
+        buf.extend_from_slice(&8u32.to_le_bytes()); // payload_len = 8
+        buf.extend_from_slice(&0.0_f32.to_le_bytes());
+        buf.extend_from_slice(&1.0_f32.to_le_bytes());
+        buf.extend_from_slice(&0.0_f32.to_le_bytes());
+        buf.extend_from_slice(&0.5_f32.to_le_bytes());
+        buf.extend_from_slice(&1.0_f32.to_le_bytes());
+
+        let idx = BinaryExpressionIndex::parse(&buf).unwrap();
+        assert_eq!(idx.timbre_model_count, 1);
+        assert_eq!(idx.vibrato_group_count, 1);
+        assert_eq!(idx.env_curves.len(), 1);
+        assert!((idx.env_curves[0].eval(0.5) - 0.75).abs() < 1e-5);
     }
 }

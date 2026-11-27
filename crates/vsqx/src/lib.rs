@@ -325,6 +325,10 @@ fn parse_note_style(el: &XmlElement) -> NoteStyle {
             "accent" => st.accent = val,
             "decay" => st.decay = val,
             "opening" => st.opening = val,
+            "bendDep" => st.bend_dep = val.min(100),
+            "bendLen" => st.bend_len = val.min(100),
+            "risePort" => st.rise_port = val != 0,
+            "fallPort" => st.fall_port = val != 0,
             "vibLen" => st.vib_len = val,
             "vibType" => st.vib_type = val,
             _ => {}

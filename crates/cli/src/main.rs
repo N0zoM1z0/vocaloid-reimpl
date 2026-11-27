@@ -10,7 +10,10 @@ use v3_core::{
     write_mono_wav_i16,
 };
 use v3_daisy::{compile_musical_part, compile_project_track};
-use v3_dbm::{DdbChunk, DdbReader, DdiChunk, DdiFile, VvdMetadata, discover_voicebank_bundle};
+use v3_dbm::{
+    DdbChunk, DdbReader, DdiChunk, DdiFile, ExpressionCatalog, VvdMetadata,
+    discover_voicebank_bundle,
+};
 use v3_dse::{DseEngine, DseStaticConfig, SmsSynthesizer, VoiceBank};
 use v3_g2p::{JapanesePhonemizer, Phonemizer};
 use v3_vsqx::{MusicalPart, VsqxProject};
@@ -22,6 +25,7 @@ fn print_usage() {
            v3-reimpl info\n\
            v3-reimpl inspect-vsqx <project.vsqx>\n\
            v3-reimpl inspect-db <voicebank-compid-dir> [--tree] [--unit <query>]\n\
+           v3-reimpl inspect-exp <expdbdir>\n\
            v3-reimpl sing --voice <dir> --phonemes \"a,i,M,e,o\" --notes \"60,62,64,65,67\" [--bpm 120] -o <out.wav>\n\
            v3-reimpl render-vsqx <project.vsqx> --voice <dir> [--track 0] [--keep-lead-in] -o <out.wav>\n\
            v3-reimpl render-smoke <output.wav>"
@@ -233,6 +237,38 @@ fn cmd_inspect_db(args: &[String]) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+fn cmd_inspect_exp(path: &str) -> Result<(), String> {
+    let cat = ExpressionCatalog::load_from_expdbdir(path).map_err(|e| e.to_string())?;
+    println!("expdb      : {path}");
+    println!("exp name   : {}", cat.exp_db_name);
+    println!("vibratos   : {} presets", cat.vibratos.len());
+    let mut ids: Vec<u8> = cat.vibratos.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids.into_iter().take(6) {
+        let p = &cat.vibratos[&id];
+        println!(
+            "  [{id:2}] {:<18} ({}) len={} depth={}->{} rate={}->{}",
+            p.display_name,
+            p.aic_filename,
+            p.length_ticks,
+            p.start_depth,
+            p.end_depth,
+            p.start_rate,
+            p.end_rate
+        );
+    }
+    if let Some(bin) = &cat.binary_index {
+        println!(
+            "expa2.ddi  : {} bytes, TMM={}, VIB={}, ENV_curves={}",
+            bin.total_bytes,
+            bin.timbre_model_count,
+            bin.vibrato_group_count,
+            bin.env_curves.len()
+        );
+    }
     Ok(())
 }
 
@@ -473,6 +509,10 @@ fn main() -> ExitCode {
             None => Err("missing <project.vsqx>".into()),
         },
         Some("inspect-db") => cmd_inspect_db(&args[2..]),
+        Some("inspect-exp") => match args.get(2) {
+            Some(path) => cmd_inspect_exp(path),
+            None => Err("missing <expdbdir>".into()),
+        },
         Some("sing") => cmd_sing(&args[2..]),
         Some("render-vsqx") => cmd_render_vsqx(&args[2..]),
         Some("render-smoke") => match args.get(2) {

@@ -10,7 +10,8 @@ use crate::fft::{
     Complex, analyze_snd_frame_1024, compute_min_phase_cepstrum, make_hann_512, synthesize_frame_512,
 };
 use crate::sms::{
-    TimbreParams, eval_frame_harmonics_db, extract_voiced_residual_spectrum, first_voiced_frame,
+    TimbreParams, accumulate_harmonics_phasor, decorrelate_looped_residual_phase,
+    eval_frame_harmonics_db, extract_voiced_residual_spectrum, first_voiced_frame,
     ping_pong_frame, unit_voiced_energy,
 };
 use crate::voice::{LoadedUnit, VoiceBank};
@@ -75,6 +76,7 @@ pub struct StreamingSmsEngine {
     gen_val: f64,
     ope_val: f64,
     bre_val: f64,
+    por_val: f64,
 
     // Persistent synthesis state.
     hann_512: [f64; 512],
@@ -113,6 +115,7 @@ impl StreamingSmsEngine {
             gen_val: 64.0,
             ope_val: 127.0,
             bre_val: 0.0,
+            por_val: 64.0,
             hann_512: make_hann_512(),
             anal_fft: [Complex::ZERO; ANAL_FFT_SIZE],
             res_half: [Complex::ZERO; SYN_BINS],
@@ -207,6 +210,7 @@ impl StreamingSmsEngine {
         self.gen_val = 64.0;
         self.ope_val = 127.0;
         self.bre_val = 0.0;
+        self.por_val = 64.0;
         self.res_ola.fill(0.0);
         self.phases.fill(0.0);
         self.prev_freqs.fill(0.0);
@@ -290,7 +294,7 @@ impl StreamingSmsEngine {
                     ControlKind::Gen => self.gen_val = f64::from(val).clamp(0.0, 127.0),
                     ControlKind::Ope => self.ope_val = f64::from(val).clamp(0.0, 127.0),
                     ControlKind::Bre => self.bre_val = f64::from(val).clamp(0.0, 127.0),
-                    ControlKind::Por => {}
+                    ControlKind::Por => self.por_val = f64::from(val).clamp(0.0, 127.0),
                 }
             } else {
                 remaining_ctrls.push((ct, kind, val));
@@ -325,7 +329,8 @@ impl StreamingSmsEngine {
                 if self.frame_idx == note.start_frame && !note.legato_from_prev {
                     self.smoothed_f0 = desired_f0;
                 } else {
-                    self.smoothed_f0 += (desired_f0 - self.smoothed_f0) * 0.55;
+                    let alpha = (0.52 - 0.36 * (self.por_val / 127.0)).clamp(0.12, 0.60);
+                    self.smoothed_f0 += (desired_f0 - self.smoothed_f0) * alpha;
                 }
 
                 let dyn_norm = self.dyn_val / 127.0;
@@ -430,6 +435,13 @@ impl StreamingSmsEngine {
                                 sr,
                                 &mut self.res_half,
                             );
+                            if rel_frame >= note.attack_out_frames + 24 {
+                                decorrelate_looped_residual_phase(
+                                    &mut self.res_half,
+                                    self.frame_idx,
+                                    sr,
+                                );
+                            }
                         }
                     }
                 } else {
@@ -449,36 +461,25 @@ impl StreamingSmsEngine {
 
         synthesize_frame_512(&self.res_half, &mut self.res_work, &mut self.res_time);
 
-        let n_out = out.len().min(HOP_SAMPLES);
-        for (s_idx, dst) in out.iter_mut().enumerate().take(n_out) {
-            let frac = (s_idx as f64) / (HOP_SAMPLES as f64);
-            let res_sample = self.res_ola[s_idx] + self.res_time[s_idx] * res_out_gain;
-            self.res_ola[s_idx] =
-                self.res_ola[HOP_SAMPLES + s_idx] + self.res_time[HOP_SAMPLES + s_idx] * res_out_gain;
+        let mut hop_buf = [0.0_f64; HOP_SAMPLES];
+        for (s_idx, dst) in hop_buf.iter_mut().enumerate() {
+            *dst = self.res_ola[s_idx] + self.res_time[s_idx] * res_out_gain;
+            self.res_ola[s_idx] = self.res_ola[HOP_SAMPLES + s_idx]
+                + self.res_time[HOP_SAMPLES + s_idx] * res_out_gain;
             self.res_ola[HOP_SAMPLES + s_idx] = 0.0;
+        }
+        accumulate_harmonics_phasor(
+            &mut hop_buf,
+            &mut self.phases,
+            &self.prev_freqs,
+            &target_freqs,
+            &self.prev_amps,
+            &target_amps,
+            sr,
+        );
 
-            let mut sum = res_sample;
-            for k in 0..MAX_HARMONICS {
-                let a0 = self.prev_amps[k];
-                let a1 = target_amps[k];
-                if a0 < 1e-6 && a1 < 1e-6 {
-                    continue;
-                }
-                let f0 = if self.prev_freqs[k] > 1.0 {
-                    self.prev_freqs[k]
-                } else {
-                    target_freqs[k]
-                };
-                let f1 = if target_freqs[k] > 1.0 {
-                    target_freqs[k]
-                } else {
-                    self.prev_freqs[k]
-                };
-                let freq = f0 + (f1 - f0) * frac;
-                let amp = a0 + (a1 - a0) * frac;
-                self.phases[k] = (self.phases[k] + TAU * freq / sr) % TAU;
-                sum += amp * self.phases[k].sin();
-            }
+        let n_out = out.len().min(HOP_SAMPLES);
+        for (dst, &sum) in out.iter_mut().zip(hop_buf.iter()).take(n_out) {
             *dst = (sum * 32_765.0).clamp(-32_765.0, 32_765.0).round() as i16;
         }
         for dst in out.iter_mut().skip(n_out) {

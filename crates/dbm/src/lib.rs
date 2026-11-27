@@ -16,7 +16,7 @@ use v3_core::V3Error;
 
 pub use ddb::{DdbChunk, DdbReader, EnvelopeCurve, EprResonance, EprSource, SmsFrame, SndChunk};
 pub use ddi::{DdiChunk, DdiFile, DdiStats, PhonemeGroup, PhoneticDictionary, UnitPartMeta};
-pub use exp::{ExpressionCatalog, VibratoPreset};
+pub use exp::{BinaryExpressionIndex, ExpressionCatalog, VibratoPreset};
 pub use vvd::VvdMetadata;
 
 /// Discovered voicebank file bundle on disk (typically under a CompID directory).

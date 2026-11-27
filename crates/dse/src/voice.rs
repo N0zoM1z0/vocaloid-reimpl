@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use v3_core::V3Error;
 use v3_dbm::{
-    DdbChunk, DdbReader, DdiChunk, DdiFile, SmsFrame, VvdMetadata, discover_voicebank_bundle,
+    DdbReader, DdiChunk, DdiFile, SmsFrame, VvdMetadata, discover_voicebank_bundle,
 };
 
 /// A decoded voicebank acoustic unit (`STAp` or `ARTp`/`ARTx`) ready for synthesis.
@@ -127,22 +127,19 @@ impl VoiceBank {
             let Some(meta) = &chunk.part_meta else {
                 continue;
             };
-            let mut frames = Vec::with_capacity(meta.frame_offsets.len());
-            let mut f0_vals = Vec::new();
-            for &off in &meta.frame_offsets {
-                if let Ok(DdbChunk::Frm2(frm)) = self.ddb.read_chunk_at(off) {
-                    if let Some(f0) = frm.f0_hz
-                        && f0 > 50.0
-                        && f0 < 2000.0
-                        && !frm.freqs_hz.is_empty()
-                    {
-                        f0_vals.push(f0);
-                    }
-                    frames.push(*frm);
-                }
-            }
+            let frames = self.ddb.read_frm2_batch(&meta.frame_offsets);
             if frames.is_empty() {
                 continue;
+            }
+            let mut f0_vals = Vec::with_capacity(frames.len());
+            for frm in &frames {
+                if let Some(f0) = frm.f0_hz
+                    && f0 > 50.0
+                    && f0 < 2000.0
+                    && !frm.freqs_hz.is_empty()
+                {
+                    f0_vals.push(f0);
+                }
             }
             f0_vals.sort_by(|a, b| a.total_cmp(b));
             let mean_f0_hz = if f0_vals.is_empty() {

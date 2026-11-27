@@ -159,8 +159,15 @@ impl DaisyNrpnDecoder {
                             self.pending.phoneme_chars.push(val);
                         }
                     }
-                    0x50 | 0x51 | 0x58 => {
-                        // bendDep, bendLen, portamento flags (accepted for protocol compatibility).
+                    0x50 => {
+                        self.pending.style.bend_dep = val.min(100);
+                    }
+                    0x51 => {
+                        self.pending.style.bend_len = val.min(100);
+                    }
+                    0x58 => {
+                        self.pending.style.rise_port = (val & 1) != 0;
+                        self.pending.style.fall_port = (val & 2) != 0;
                     }
                     0x59 => {
                         self.pending.style.decay = val.min(100);
@@ -329,6 +336,10 @@ pub fn encode_event_to_nrpn(ev: &DaisyEvent, delay_ms: u16) -> Vec<DseMidiPacket
             for (i, &b) in bytes.iter().enumerate() {
                 push_nrpn_7(&mut pkts, 0x50, 0x13 + (i as u8), b);
             }
+            push_nrpn_7(&mut pkts, 0x50, 0x50, style.bend_dep.min(100));
+            push_nrpn_7(&mut pkts, 0x50, 0x51, style.bend_len.min(100));
+            let port_flags = u8::from(style.rise_port) | (u8::from(style.fall_port) << 1);
+            push_nrpn_7(&mut pkts, 0x50, 0x58, port_flags);
             push_nrpn_7(&mut pkts, 0x50, 0x59, style.decay.min(100));
             push_nrpn_7(&mut pkts, 0x50, 0x5A, style.accent.min(100));
             push_nrpn_7(&mut pkts, 0x50, 0x5B, style.opening.min(127));

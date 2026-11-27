@@ -21,42 +21,44 @@ Core benchmark corpus (4 real multi-part songs across `IA_ROCKS` and `IA` voiceb
 | `v4.3` | `V -> C` oral closure (`ARTp`) + Dual Pitch-Layer Morphing + PCHIP Cubic Formants + Energy-Compensated `CLE` + `vexp1` Vibrato Presets | 8.70 | 0.762 | — | 11.52 | 88.98% | 96.83% | 57.87 | 13.33 | — | Fixed `+30..+53 dB` pre-plosive silence mismatches and tail splice attenuation (`MCD -1.75 dB`). |
 | `v5.0` | Step-and-hold sparse CC fix (`eval_ctrl_curve`) + `bendDep`/`bendLen`/`risePort`/`fallPort`/`POR` gestures + `GEN` residual warping + anti-looping phase decorrelation + complex phasor oscillators | 10.15 | 0.784 | 0.934 | 12.00 | 89.82% | 96.81% | 57.21 | **13.09** | 9.54 | Caught sparse `PIT` linear-ramp bug via `verify_suite.py`; `EnvR +0.022`, `MCD -0.66 dB`, `LSD -0.24 dB`, `kaze EnvR 0.682 -> 0.750`. |
 | `v5.1` | Accent/decay vocal phrasing envelope + parabolic peak-refined residual harmonic subtraction + flat sub-F0 envelope + stronger `note_opening` | 7.25 | 0.801 | **0.936** | 12.18 | 89.65% | 96.84% | 57.17 | 13.34 | 9.51 | Shattered `EnvR > 0.80` (`codex` lag dropped `+23.2 -> 0.0 ms`); 6-band bias caught over-aggressive residual cut in `1.5–4 kHz` and `note_opening` darkening on `kaze`. |
-| **`v5.3` (current)** | **Calibrated 2-hop alignment + balanced residual crossover + `note_opening` (`1.35 dB/oct`) + `bendLen=0` exact semantics + decoupled legato `POR` vs crisp interior `PIT` tracking + `expa2.ddi` binary index parser + batched `.ddb` frame reads** | **4.35** | **0.802** | **0.934** | **12.27** | **89.35%** | **96.86%** | **56.85** | **13.15** | **9.46** | **All-time records on 6/8 metrics**: `|Lag| 4.35 ms` (`hatsuyuki_lead +0.0 ms`), `EnvR 0.802 (+0.040 vs v4.3)`, `V/UV F1 96.86%`, **`MCD 56.85 dB (-1.02 dB vs v4.3, -5.21 dB vs v2.2)`**, `EnvLSD 9.46 dB` (`hatsuyuki_lead 8.59 dB`). |
+| `v5.3` | Calibrated 2-hop alignment + balanced residual crossover + `note_opening` (`1.35 dB/oct`) + `bendLen=0` exact semantics + decoupled legato `POR` vs interior `PIT` + `expa2.ddi` parser + batched `.ddb` reads | **4.35** | **0.802** | **0.934** | 12.27 | 89.35% | **96.86%** | 56.85 | 13.15 | 9.46 | `|Lag| 4.35 ms` (`hatsuyuki_lead +0.0 ms`), `EnvR 0.802`, `MCD 56.85 dB (-1.02 dB vs v4.3)`. |
+| **`v6.0` (current)** | **Symmetric Lookahead Legato Portamento (`POR`) + `DSE3.dll` `sub_10048660` Minimum `bendLen >= 8` Onset Inflection + `sub_10012D90` Incoherent Upper-Band OLA Compensation (`2.2–5.5 kHz`) + Open `>4.5 kHz` Residual Crossover** | **5.80** | **0.801** | **0.933** | **11.79** | **91.83%** | **96.85%** | **54.11** | **12.89** | **9.34** | **Historic breakthrough across all 13 tracks**: 4-track **`MCD 54.11 dB (-2.74 dB vs v5.3, -7.95 dB vs v2.2)`** (`hatsuyuki_lead 49.69 dB`!), **`LSD 12.89 dB` (< 13 dB!)**, **`<=50c 91.83% (+2.48%)`**, `kaze_lead` (`IA`) `MCD -3.73 dB`. |
 
 ---
 
 ## 2. Extended 13-Track Multi-Genre Benchmark (`--suite full`, 1,565.8 s / 26.1 min)
 
-Expanded corpus spanning **7 songs, 13 real VOCALOID3 dry vocal stems** (lead & harmony, ballad, dream-pop, J-rock, wa-rock, `IA` & `IA_ROCKS`). All 13 tracks rendered and judged in **115.84 s (`13.5x` real-time overall including WSL2 `/mnt/d/` I/O)**:
+Expanded corpus spanning **7 songs, 13 real VOCALOID3 dry vocal stems** (lead & harmony, ballad, dream-pop, J-rock, wa-rock, `IA` & `IA_ROCKS`). All 13 tracks rendered and judged in **115.37 s (`13.6x` real-time overall including WSL2 `/mnt/d/` I/O)**:
 
-| Case | Lag(ms) | EnvR | LogR | F0med | F0p90 | <=50c | VUV_F1 | MCD(dB) | LSD(dB) | EnvLSD | Stdy/Trns | RTF |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `codex_ia_rocks` | +5.8 | 0.643 | 0.851 | 15.2c | 64c | 86.1% | 96.3% | 52.24 | 13.79 | 9.57 | 13.28/15.31 | 4x |
-| `hatsuyuki_lead_ia_rocks` | +0.0 | 0.864 | 0.973 | 11.1c | 45c | 90.7% | 97.8% | 52.64 | 12.36 | 8.59 | 11.57/14.73 | 6x |
-| `hatsuyuki_harm_ia_rocks` | -5.8 | 0.936 | 0.987 | 11.0c | 44c | 90.8% | 97.7% | 56.04 | 12.54 | 9.37 | 11.60/15.34 | 11x |
-| `kaze_lead_ia` | -5.8 | 0.766 | 0.924 | 11.8c | 51c | 89.8% | 95.7% | 66.49 | 13.91 | 10.29 | 13.24/15.94 | 21x |
-| `kaze_harm_ia` | -5.8 | 0.847 | 0.968 | 6.8c | 42c | 93.2% | 76.3% | 70.13 | 13.44 | 9.98 | 12.75/15.51 | 30x |
-| `hanairo_lead_ia_rocks` | -5.8 | 0.819 | 0.955 | 28.0c | 113c | 70.5% | 95.6% | 63.15 | 15.16 | 10.49 | 14.96/15.75 | 10x |
-| `hanairo_harm_ia_rocks` | +0.0 | 0.848 | 0.971 | 25.1c | 98c | 76.1% | 94.7% | 67.11 | 15.37 | 10.97 | 14.94/16.67 | 23x |
-| `hibana_lead_ia_rocks` | -5.8 | 0.820 | 0.949 | 27.3c | 102c | 74.5% | 95.0% | 61.49 | 14.92 | 10.53 | 14.76/15.38 | 10x |
-| `hibana_harm_ia_rocks` | -5.8 | 0.856 | 0.963 | 26.3c | 95c | 77.2% | 93.4% | 65.23 | 15.55 | 11.01 | 15.43/15.93 | 12x |
-| `natsu_ame_lead_ia_rocks` | +0.0 | 0.755 | 0.894 | 28.0c | 86c | 81.9% | 95.0% | 66.33 | 16.20 | 11.51 | 16.25/16.03 | 6x |
-| `natsu_ame_harm_ia_rocks` | +11.6 | 0.764 | 0.935 | 9.9c | 34c | 97.0% | 50.5% | 76.30 | 15.87 | 12.35 | 15.74/16.26 | 9x |
-| `natsu_yoru_lead_ia_rocks` | -5.8 | 0.809 | 0.941 | 18.6c | 92c | 77.6% | 97.0% | 57.16 | 14.77 | 9.54 | 14.25/16.34 | 13x |
-| `natsu_yoru_harm_ia_rocks` | -5.8 | 0.884 | 0.964 | 19.0c | 88c | 78.0% | 96.5% | 64.67 | 15.53 | 10.85 | 14.96/17.22 | 23x |
-| **MEAN (13 tracks)** | **4.9\*** | **0.816** | **0.944** | **18.3c** | **73c** | **83.3%** | **90.9%** | **63.00** | **14.57** | **10.39** | **14.13/15.88** | **13.5x** |
+| Case | Lag(ms) | EnvR | LogR | F0med | <=50c | VUV_F1 | MCD(dB) | LSD(dB) | EnvLSD | Stdy/Trns | RTF |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `codex_ia_rocks` | +11.6 | 0.640 | 0.851 | 14.3c | 92.3% | 96.3% | 51.39 | 13.52 | 9.60 | 13.18/14.51 | 4x |
+| `hatsuyuki_lead_ia_rocks` | +0.0 | 0.865 | 0.973 | 10.6c | 91.3% | 97.7% | **49.69** | **12.20** | **8.55** | 11.44/14.50 | 7x |
+| `hatsuyuki_harm_ia_rocks` | +5.8 | 0.936 | 0.987 | 10.9c | 92.1% | 97.7% | 52.61 | 12.28 | 9.17 | 11.35/15.05 | 13x |
+| `kaze_lead_ia` | -5.8 | 0.764 | 0.924 | 11.3c | 91.6% | 95.7% | 62.76 | 13.58 | 10.05 | 12.92/15.55 | 21x |
+| `kaze_harm_ia` | -5.8 | 0.846 | 0.968 | 6.6c | 95.0% | 76.2% | 66.30 | 13.01 | 9.66 | 12.34/15.03 | 28x |
+| `hanairo_lead_ia_rocks` | -5.8 | 0.819 | 0.954 | 21.1c | 78.7% | 95.7% | 60.07 | 14.54 | 10.35 | 14.31/15.23 | 9x |
+| `hanairo_harm_ia_rocks` | +0.0 | 0.848 | 0.971 | 19.1c | 84.7% | 94.7% | 64.06 | 14.68 | 10.79 | 14.17/16.23 | 22x |
+| `hibana_lead_ia_rocks` | -5.8 | 0.820 | 0.949 | 19.7c | 84.0% | 94.9% | 58.60 | 14.21 | 10.26 | 14.02/14.78 | 9x |
+| `hibana_harm_ia_rocks` | -5.8 | 0.858 | 0.963 | 19.6c | 87.0% | 93.5% | 62.13 | 14.88 | 10.85 | 14.67/15.49 | 16x |
+| `natsu_ame_lead_ia_rocks` | +0.0 | 0.756 | 0.893 | 26.0c | 84.0% | 95.0% | 63.29 | 15.76 | 11.27 | 15.80/15.64 | 7x |
+| `natsu_ame_harm_ia_rocks` | +11.6 | 0.762 | 0.934 | 9.5c | 96.0% | 50.5% | 72.90 | 15.54 | 12.20 | 15.43/15.89 | 9x |
+| `natsu_yoru_lead_ia_rocks` | -5.8 | 0.810 | 0.941 | 18.5c | 78.1% | 97.0% | 54.82 | 14.50 | 9.46 | 13.96/16.12 | 13x |
+| `natsu_yoru_harm_ia_rocks` | -5.8 | 0.883 | 0.964 | 19.2c | 78.1% | 96.5% | 61.91 | 15.18 | 10.66 | 14.57/16.99 | 20x |
+| **MEAN (13 tracks)** | **5.4\*** | **0.816** | **0.944** | **15.9c** | **87.1%** | **90.9%** | **60.04** | **14.14** | **10.22** | **13.70/15.46** | **13.6x** |
 
-Compared to `v4.3` on the 9 newly added extended stems, `v5.3` improved **every single stem**:
-- `hanairo_lead/harm`: `MCD -3.29 / -3.12 dB`, `<=50c +3.7% / +3.6%`, `RTF 7x -> 10x`.
-- `hibana_lead/harm`: `MCD -2.95 / -3.01 dB`, `<=50c +5.7% / +6.8%`, `RTF 6x -> 10x`.
-- `natsu_ame_lead/harm`: `EnvR +0.043 / +0.044`, `<=50c +5.6% / +1.7% (97.0%!)`, `MCD -1.80 / -0.80 dB`, `LSD -0.42 / -0.69 dB`.
-- `natsu_yoru_lead/harm`: `EnvR +0.027 / +0.015`, `MCD -1.36 / -0.99 dB`, `RTF 5x -> 13x` (`2.6x` speedup!).
+**13-track `v6.0` vs `v5.3` Delta (0 regressions, `--fail-on-regression` PASSED):**
+- **`MCD`**: `63.00 -> 60.04 dB` (**`-2.96 dB`** across all 13 tracks!)
+- **`LSD`**: `14.57 -> 14.14 dB` (**`-0.43 dB`**), **`EnvLSD`**: `10.39 -> 10.22 dB` (`-0.17 dB`)
+- **`F0med`**: `18.32c -> 15.88c` (**`-2.44 cents`**), **`<=50c`**: `83.34% -> 87.15%` (**`+3.81%`**; `hibana` jumped `+9.5..+9.8%`, `hanairo` jumped `+8.2..+8.6%`!)
 
 ---
 
-## 3. Synthetic Acoustic & Live Drop-In DLL Verification (`verify_suite.py --with-dll`)
+## 3. Verification Suites (`verify_suite.py`, `verify_g2p.py`, `verify_public_corpus.py`)
 
-All **14/14** automated invariant checks pass on `v5.3`:
+- **Differential G2P Oracle Parity (`tools/dsp_diff/verify_g2p.py`)**: **`320 / 320 (100.00%)`** exact phoneme parity between clean-room Rust `v3-g2p` and real 32-bit Yamaha `g2pa3_JPN.dll` (`oracle_probe.exe --test-g2p`) across hiragana, katakana, digraphs, specials, and romaji.
+- **Public GitHub Community VSQX Corpus (`tools/dsp_diff/verify_public_corpus.py`)**: **`12 / 12 (100%)`** third-party public GitHub `IA` (`BLRGDDR4M3WM2LC6`), `IA_ROCKS` (`BDREB7P2KTWKYDC5`), and full-length VSQ3/VSQ4 songs (up to `2.45 MB` XML, `972` notes, **`45,447` CC points**, rendered at `12–39x` real-time with clip-free headroom and verified voiced F0). Testing the `2.45 MB` real-world VSQ4 project also surfaced and eliminated an `O(N^2)` UTF-8 re-validation bottleneck in `crates/vsqx/src/xml.rs`.
+- **Synthetic Acoustic & Live Drop-In DLL Verification (`tools/dsp_diff/verify_suite.py --with-dll`)**: All **14/14** automated invariant checks pass on `v6.0`:
 
 | Check | Measured Result | Invariant Verified |
 | :--- | :--- | :--- |

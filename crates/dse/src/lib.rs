@@ -7,6 +7,7 @@
 //! - future real-time GUI editors, DAW plugins, or MCP backends.
 
 pub mod fft;
+pub mod session;
 pub mod sms;
 pub mod streaming;
 pub mod voice;
@@ -15,6 +16,7 @@ use std::f64::consts::TAU;
 use v3_core::{DEFAULT_SAMPLE_RATE, DSE_FRAME_SAMPLES, MidiNote};
 use v3_daisy::{DaisyEvent, DaisyStream};
 
+pub use session::{RenderStats, VocaloidSession, VoiceBankInfo, discover_voicebanks};
 pub use sms::SmsSynthesizer;
 pub use streaming::StreamingSmsEngine;
 pub use voice::{LoadedUnit, VoiceBank};

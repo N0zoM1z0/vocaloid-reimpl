@@ -16,6 +16,24 @@
 #endif
 
 typedef const char *(__cdecl *G2paGetVersionStringFn)(void);
+typedef int (__cdecl *G2paCreateFn)(int);
+typedef int (__cdecl *G2paDeleteFn)(int);
+typedef int (__cdecl *G2paInitFn)(int);
+typedef int (__cdecl *G2paPutFn)(int, const void *);
+typedef int (__cdecl *G2paGetFn)(int, void *);
+
+/* Verified g2pa3_JPN.dll input/output structs (sub_10001280, sub_100013E0, sub_10001320). */
+typedef struct G2paInput {
+    uint32_t field0;
+    uint32_t field1;
+    wchar_t lyric[32];
+} G2paInput;
+
+typedef struct G2paOutput {
+    uint32_t count;
+    wchar_t phonemes[32][8];   /* offset 4..515 (sub_100013E0: stride 16 bytes, max 7 wchars) */
+    wchar_t lyrics[32][32];    /* offset 516..2563 (sub_10001320: stride 64 bytes, max 31 wchars) */
+} G2paOutput;
 
 /* Verified DSE3.dll C ABI (see docs/reverse-engineering/01-dse3-abi.md). */
 typedef struct DseStaticSetting {
@@ -385,12 +403,95 @@ static int test_dscl_with_dropin_dse(const wchar_t *runtime_dir, const wchar_t *
     return (open_ok && dbm_rc == 0 && synth_ok && peak > 500) ? 0 : 1;
 }
 
+static int test_g2p_corpus(const wchar_t *runtime_dir, const wchar_t *corpus_path) {
+    SetDllDirectoryW(runtime_dir);
+    wchar_t dll_path[MAX_PATH];
+    _snwprintf(dll_path, MAX_PATH, L"%ls\\g2pa3_JPN.dll", runtime_dir);
+
+    HMODULE mod = LoadLibraryW(dll_path);
+    if (!mod) {
+        fprintf(stderr, "[FAIL] LoadLibraryW(%ls) failed: win32=%lu\n",
+                dll_path, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    G2paCreateFn create_fn = (G2paCreateFn)(uintptr_t)GetProcAddress(mod, "g2paCreate");
+    G2paDeleteFn del_fn = (G2paDeleteFn)(uintptr_t)GetProcAddress(mod, "g2paDelete");
+    G2paInitFn init_fn = (G2paInitFn)(uintptr_t)GetProcAddress(mod, "g2paInit");
+    G2paPutFn put_fn = (G2paPutFn)(uintptr_t)GetProcAddress(mod, "g2paPut");
+    G2paGetFn get_fn = (G2paGetFn)(uintptr_t)GetProcAddress(mod, "g2paGet");
+    if (!create_fn || !del_fn || !init_fn || !put_fn || !get_fn) {
+        fprintf(stderr, "[FAIL] Missing g2pa3_JPN.dll exports\n");
+        FreeLibrary(mod);
+        return 1;
+    }
+
+    int h = create_fn(0);
+    if (h < 0) {
+        fprintf(stderr, "[FAIL] g2paCreate(0) -> %d\n", h);
+        FreeLibrary(mod);
+        return 1;
+    }
+
+    FILE *fp = _wfopen(corpus_path, L"rb");
+    if (!fp) {
+        fprintf(stderr, "[FAIL] Cannot open corpus file %ls\n", corpus_path);
+        del_fn(h);
+        FreeLibrary(mod);
+        return 1;
+    }
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len == 0) continue;
+
+        G2paInput inp;
+        memset(&inp, 0, sizeof(inp));
+        MultiByteToWideChar(CP_UTF8, 0, line, -1, inp.lyric, 31);
+
+        init_fn(h);
+        put_fn(h, &inp);
+        put_fn(h, NULL);
+
+        G2paOutput out;
+        memset(&out, 0, sizeof(out));
+        int rc = get_fn(h, &out);
+        if (rc == 0 && out.count > 0) {
+            printf("%s\t", line);
+            for (uint32_t i = 0; i < out.count && i < 32; ++i) {
+                char ph_utf8[128] = {0};
+                WideCharToMultiByte(CP_UTF8, 0, out.phonemes[i], -1, ph_utf8, sizeof(ph_utf8) - 1, NULL, NULL);
+                if (i > 0) printf(" ");
+                printf("%s", ph_utf8);
+            }
+            printf("\n");
+        } else {
+            printf("%s\t<ERR:%d>\n", line, rc);
+        }
+    }
+
+    fclose(fp);
+    del_fn(h);
+    FreeLibrary(mod);
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  oracle_probe.exe <Vocaloid3FE-dir>\n  oracle_probe.exe --test-dse <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n  oracle_probe.exe --test-dscl <Vocaloid3FE-dir> <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n");
+        fprintf(stderr, "Usage:\n  oracle_probe.exe <Vocaloid3FE-dir>\n  oracle_probe.exe --test-g2p <Vocaloid3FE-dir> <utf8-corpus.txt>\n  oracle_probe.exe --test-dse <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n  oracle_probe.exe --test-dscl <Vocaloid3FE-dir> <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n");
         return 2;
+    }
+
+    if (argc >= 4 && wcscmp(argv[1], L"--test-g2p") == 0) {
+        int res = test_g2p_corpus(argv[2], argv[3]);
+        fflush(stdout);
+        return res;
     }
 
     if (argc >= 4 && wcscmp(argv[1], L"--test-dscl") == 0) {

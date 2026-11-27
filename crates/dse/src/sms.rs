@@ -388,16 +388,26 @@ impl SmsSynthesizer {
                 let pos_in_note = frame_idx.saturating_sub(note.start_frame);
 
                 // Per-note onset pitch bend scoop (`bendDep` / `bendLen`) & release `fallPort`.
+                // Verified against `DSE3.dll` `sub_10048660`: when `bendDep > 0`, `bendLen` has a
+                // minimum floor of `8` (giving natural vocal onset inflection even when XML bendLen=0);
+                // setting `bendDep == 0` disables onset scoop completely.
                 let mut gesture_semitones = 0.0_f64;
-                if !in_release && note.style.bend_dep > 0 && note.style.bend_len > 0 {
+                if !in_release && note.style.bend_dep > 0 {
                     let dep = f64::from(note.style.bend_dep.min(100));
-                    let len_frames = ((f64::from(note.style.bend_len.min(100)) / 100.0)
-                        * (note_len_frames as f64))
-                        .clamp(6.0, (note_len_frames as f64) * 0.65);
+                    let eff_len = f64::from(note.style.bend_len.clamp(8, 100));
+                    let max_len = ((note_len_frames as f64) * 0.75).max(2.0);
+                    let min_len = 12.0_f64.min(max_len);
+                    let len_frames = ((eff_len / 100.0) * (note_len_frames as f64))
+                        .clamp(min_len, max_len);
                     if (pos_in_note as f64) < len_frames {
                         let u = (pos_in_note as f64) / len_frames;
                         let shape = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
-                        let scoop_cents = (dep * 2.4).min(250.0);
+                        let scoop_cents = if note.style.bend_len > 0 {
+                            (dep * 2.4).min(250.0)
+                        } else {
+                            // Subtle natural onset inflection when XML `bendLen == 0` (`DSE3` floor=8).
+                            (dep * 2.1).min(90.0)
+                        };
                         gesture_semitones -= (scoop_cents / 100.0) * shape;
                     }
                 }
@@ -410,6 +420,41 @@ impl SmsSynthesizer {
                     let rlen = (note.release_frames.max(1)) as f64;
                     gesture_semitones -= 0.75 * ((rpos + 0.5) / rlen).clamp(0.0, 1.0);
                 }
+
+                // Symmetric lookahead legato portamento centered on the note boundary (`POR` timing):
+                // Real VOCALOID3 begins gliding ~55-75 ms *before* a legato note transition and settles
+                // ~30-45 ms *after*, eliminating ±150..280c pitch step errors at note joins.
+                let por_norm = por / 127.0;
+                let port_pre = (4.0 + 12.0 * por_norm).round(); // ~10 frames (58ms) at POR=64
+                let port_post = (3.0 + 8.0 * por_norm).round(); // ~7 frames (40ms) at POR=64
+                let mut port_log_f0 = note.base_f0_hz.ln();
+                if !in_release
+                    && note.legato_from_prev
+                    && active_idx > 0
+                    && (frame_idx as f64) < (note.start_frame as f64) + port_post
+                {
+                    let prev_f0 = planned[active_idx - 1].base_f0_hz;
+                    let span = (port_pre + port_post).max(1.0);
+                    let u = (((frame_idx as f64) - ((note.start_frame as f64) - port_pre)) / span)
+                        .clamp(0.0, 1.0);
+                    let s = 0.5 - 0.5 * (std::f64::consts::PI * u).cos();
+                    port_log_f0 = prev_f0.ln() + (note.base_f0_hz.ln() - prev_f0.ln()) * s;
+                } else if !in_release
+                    && active_idx + 1 < planned.len()
+                    && planned[active_idx + 1].legato_from_prev
+                {
+                    let next_note = &planned[active_idx + 1];
+                    let boundary = next_note.start_frame as f64;
+                    let pre_start = (boundary - port_pre).max(note.start_frame as f64 + 2.0);
+                    if (frame_idx as f64) >= pre_start && (frame_idx as f64) < boundary {
+                        let span = ((boundary - pre_start) + port_post).max(1.0);
+                        let u = (((frame_idx as f64) - pre_start) / span).clamp(0.0, 1.0);
+                        let s = 0.5 - 0.5 * (std::f64::consts::PI * u).cos();
+                        port_log_f0 =
+                            note.base_f0_hz.ln() + (next_note.base_f0_hz.ln() - note.base_f0_hz.ln()) * s;
+                    }
+                }
+                let base_port_f0 = port_log_f0.exp();
 
                 let vib_semitones = if note.style.vib_len > 0 && note.style.vib_type > 0 {
                     let frac_note = (pos_in_note as f64) / (note_len_frames as f64);
@@ -443,21 +488,14 @@ impl SmsSynthesizer {
                     0.0
                 };
 
-                let desired_f0 = note.base_f0_hz
+                let desired_f0 = base_port_f0
                     * 2.0_f64.powf((bend_semitones + gesture_semitones + vib_semitones) / 12.0);
                 if frame_idx == note.onset_frame && !note.legato_from_prev {
                     smoothed_f0 = desired_f0;
-                } else if note.legato_from_prev && pos_in_note < 14 {
-                    // POR-controlled smooth legato portamento strictly across note-to-note joins.
-                    let por_norm = por / 127.0;
-                    let mut alpha = (0.55 - 0.38 * por_norm).clamp(0.14, 0.62);
-                    if note.style.rise_port && desired_f0 > smoothed_f0 {
-                        alpha *= 0.65;
-                    }
-                    smoothed_f0 += (desired_f0 - smoothed_f0) * alpha;
                 } else {
-                    // Crisp tracking of PIT bends and vibrato inside steady note interiors.
-                    smoothed_f0 += (desired_f0 - smoothed_f0) * 0.65;
+                    // Portamento is already smoothly shaped by `base_port_f0`; track tightly
+                    // while smoothing any single-frame control discontinuities.
+                    smoothed_f0 += (desired_f0 - smoothed_f0) * 0.72;
                 }
 
                 // Exact DSE3.dll DYN curve (`sub_100190B0` lines 168-172):
@@ -906,8 +944,8 @@ pub(crate) fn extract_voiced_residual_spectrum(
         }
         let hp = ((freq - 750.0) / 1100.0).clamp(0.0, 1.0);
         let hp_smooth = hp * hp * (3.0 - 2.0 * hp);
-        // Natural voiced-to-breathiness crossover: clean mid presence, full breath air above 4.5 kHz.
-        let hf_open = 0.38 + 0.92 * ((freq - 2800.0) / 3400.0).clamp(0.0, 1.0);
+        // Natural voiced-to-breathiness crossover: clean mid presence, open breath air above 4.5 kHz.
+        let hf_open = 0.32 + 1.25 * ((freq - 3200.0) / 3600.0).clamp(0.0, 1.0);
         let t_gain = 10.0_f64.powf((timbre_db_offset(freq, timbre) * 0.5) / 20.0);
         *dst = dst.scale(VOICED_RESIDUAL_BASE_GAIN * bre_mul * hp_smooth * hf_open * t_gain);
     }
@@ -1051,7 +1089,18 @@ pub(crate) fn eval_frame_harmonics_db(
             (None, _) => eval_epr_envelope_db(frame, lookup_hz),
         };
         *dst = match base_db {
-            Some(bdb) => (bdb + timbre_db_offset(freq, timbre) + base_gain_db).max(-110.0),
+            Some(bdb) => {
+                // Compensate `DSE3.dll` `sub_10012D90` incoherent upper-band OLA attenuation:
+                // DSE3 applies progressive harmonic phase dispersion above 2 kHz before 50%-overlap
+                // Hann OLA, reducing coherent harmonic energy in the 2.2-5.5 kHz formant band by ~2.5 dB.
+                let ola_comp_db = if (1600.0..=7500.0).contains(&freq) {
+                    let x = (freq.ln() - 3600.0_f64.ln()) / 0.48;
+                    -2.4 * (-0.5 * x * x).exp()
+                } else {
+                    0.0
+                };
+                (bdb + timbre_db_offset(freq, timbre) + ola_comp_db + base_gain_db).max(-110.0)
+            }
             None => -120.0,
         };
         count = k + 1;

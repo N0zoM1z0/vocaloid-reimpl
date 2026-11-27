@@ -14,7 +14,9 @@ use v3_dbm::{
     DdbChunk, DdbReader, DdiChunk, DdiFile, ExpressionCatalog, VvdMetadata,
     discover_voicebank_bundle,
 };
-use v3_dse::{DseEngine, DseStaticConfig, SmsSynthesizer, VoiceBank};
+use v3_dse::{
+    DseEngine, DseStaticConfig, RenderStats, VocaloidSession, discover_voicebanks,
+};
 use v3_g2p::{JapanesePhonemizer, Phonemizer};
 use v3_vsqx::{MusicalPart, VsqxProject};
 
@@ -23,11 +25,13 @@ fn print_usage() {
         "v3-reimpl - Clean-room VOCALOID3 synthesis engine CLI\n\n\
          USAGE:\n\
            v3-reimpl info\n\
+           v3-reimpl g2p <lyric> [lyric...]\n\
+           v3-reimpl list-voices <voicedb-root> [--json]\n\
            v3-reimpl inspect-vsqx <project.vsqx>\n\
            v3-reimpl inspect-db <voicebank-compid-dir> [--tree] [--unit <query>]\n\
            v3-reimpl inspect-exp <expdbdir>\n\
            v3-reimpl sing --voice <dir> --phonemes \"a,i,M,e,o\" --notes \"60,62,64,65,67\" [--bpm 120] -o <out.wav>\n\
-           v3-reimpl render-vsqx <project.vsqx> --voice <dir> [--track 0] [--keep-lead-in] -o <out.wav>\n\
+           v3-reimpl render-vsqx <project.vsqx> --voice <dir> [--track 0] [--keep-lead-in] [--json] -o <out.wav>\n\
            v3-reimpl render-smoke <output.wav>"
     );
 }
@@ -355,11 +359,75 @@ fn cmd_sing(args: &[String]) -> Result<(), String> {
         DEFAULT_TICKS_PER_BEAT,
     );
 
-    let mut voice = VoiceBank::open_dir(voice_dir).map_err(|e| e.to_string())?;
-    let synth = SmsSynthesizer::new(DEFAULT_SAMPLE_RATE);
-    let pcm = synth.render_stream_i16(&stream, &mut voice, 250.0);
+    let mut session = VocaloidSession::new(DEFAULT_SAMPLE_RATE);
+    let (pcm, stats, voice_name) = session
+        .render_stream_i16(voice_dir, &stream, 250.0)
+        .map_err(|e| e.to_string())?;
     write_mono_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &pcm).map_err(|e| e.to_string())?;
-    report_audio_stats(voice.voice_name(), &pcm, out_wav);
+    report_audio_stats(&voice_name, &stats, out_wav);
+    Ok(())
+}
+
+fn cmd_g2p(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("missing <lyric> [lyric...]".into());
+    }
+    let g2p = JapanesePhonemizer;
+    for tok in args {
+        let ph = g2p
+            .lyric_to_phoneme(tok)
+            .unwrap_or_else(|| g2p.default_phoneme().to_string());
+        println!("{tok}\t{ph}");
+    }
+    Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn cmd_list_voices(args: &[String]) -> Result<(), String> {
+    let root = args.first().ok_or("missing <voicedb-root>")?;
+    let as_json = args.iter().skip(1).any(|a| a == "--json");
+    let voices = discover_voicebanks(root);
+    if as_json {
+        println!("[");
+        for (idx, v) in voices.iter().enumerate() {
+            let comma = if idx + 1 < voices.len() { "," } else { "" };
+            println!(
+                "  {{\"voice_name\": \"{}\", \"comp_id\": \"{}\", \"root_dir\": \"{}\", \"ddi_bytes\": {}, \"ddb_bytes\": {}}}{comma}",
+                json_escape(&v.voice_name),
+                json_escape(&v.comp_id),
+                json_escape(&v.root_dir.display().to_string()),
+                v.ddi_bytes,
+                v.ddb_bytes
+            );
+        }
+        println!("]");
+    } else {
+        println!("Found {} voicebank(s) under {root}:", voices.len());
+        for v in &voices {
+            println!(
+                "  {:<18} | compID={:<18} | ddi={:>7} B | ddb={:>6.1} MiB | {}",
+                v.voice_name,
+                v.comp_id,
+                v.ddi_bytes,
+                (v.ddb_bytes as f64) / (1024.0 * 1024.0),
+                v.root_dir.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -369,6 +437,7 @@ fn cmd_render_vsqx(args: &[String]) -> Result<(), String> {
     let mut out_wav: Option<&str> = None;
     let mut track_idx: usize = 0;
     let mut keep_lead_in = false;
+    let mut as_json = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -386,6 +455,7 @@ fn cmd_render_vsqx(args: &[String]) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             }
             "--keep-lead-in" => keep_lead_in = true,
+            "--json" => as_json = true,
             "-o" | "--out" => {
                 i += 1;
                 out_wav = args.get(i).map(String::as_str);
@@ -402,40 +472,48 @@ fn cmd_render_vsqx(args: &[String]) -> Result<(), String> {
     let stream = compile_project_track(&proj, track_idx, !keep_lead_in)
         .ok_or_else(|| format!("track {track_idx} not found in {vsqx_path}"))?;
 
-    let mut voice = VoiceBank::open_dir(voice_dir).map_err(|e| e.to_string())?;
-    let synth = SmsSynthesizer::new(DEFAULT_SAMPLE_RATE);
-    let pcm = synth.render_stream_i16(&stream, &mut voice, 350.0);
+    let mut session = VocaloidSession::new(DEFAULT_SAMPLE_RATE);
+    let (pcm, stats, voice_name) = session
+        .render_stream_i16(voice_dir, &stream, 350.0)
+        .map_err(|e| e.to_string())?;
     write_mono_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &pcm).map_err(|e| e.to_string())?;
-    println!(
-        "project    : {:?} (track {}, {} events)",
-        proj.seq_name,
-        track_idx,
-        stream.events.len()
-    );
-    report_audio_stats(voice.voice_name(), &pcm, out_wav);
+    if as_json {
+        println!(
+            "{{\"project\": \"{}\", \"track\": {}, \"events\": {}, \"voice\": \"{}\", \"sample_rate\": {}, \"samples\": {}, \"duration_s\": {:.3}, \"peak_dbfs\": {:.2}, \"rms_dbfs\": {:.2}, \"render_ms\": {:.1}, \"realtime_factor\": {:.1}, \"out_wav\": \"{}\"}}",
+            json_escape(&proj.seq_name),
+            track_idx,
+            stream.events.len(),
+            json_escape(&voice_name),
+            stats.sample_rate,
+            stats.sample_count,
+            stats.duration_s,
+            stats.peak_dbfs,
+            stats.rms_dbfs,
+            stats.render_ms,
+            stats.realtime_factor,
+            json_escape(out_wav),
+        );
+    } else {
+        println!(
+            "project    : {:?} (track {}, {} events)",
+            proj.seq_name,
+            track_idx,
+            stream.events.len()
+        );
+        report_audio_stats(&voice_name, &stats, out_wav);
+    }
     Ok(())
 }
 
-fn report_audio_stats(voice_name: &str, pcm: &[i16], out_wav: &str) {
-    let peak = pcm.iter().map(|s| f64::from(s.unsigned_abs()) / 32768.0).fold(0.0_f64, f64::max);
-    let rms = if pcm.is_empty() {
-        0.0
-    } else {
-        let sum_sq: f64 = pcm
-            .iter()
-            .map(|&s| {
-                let v = f64::from(s) / 32768.0;
-                v * v
-            })
-            .sum();
-        (sum_sq / (pcm.len() as f64)).sqrt()
-    };
-    let peak_db = 20.0 * peak.max(1e-12).log10();
-    let rms_db = 20.0 * rms.max(1e-12).log10();
+fn report_audio_stats(voice_name: &str, stats: &RenderStats, out_wav: &str) {
     println!(
-        "rendered   : voice={voice_name}, {} samples ({:.2}s), peak={peak_db:.2} dBFS, rms={rms_db:.2} dBFS -> {out_wav}",
-        pcm.len(),
-        (pcm.len() as f64) / f64::from(DEFAULT_SAMPLE_RATE)
+        "rendered   : voice={voice_name}, {} samples ({:.2}s), peak={:.2} dBFS, rms={:.2} dBFS, render={:.0}ms ({:.1}x RT) -> {out_wav}",
+        stats.sample_count,
+        stats.duration_s,
+        stats.peak_dbfs,
+        stats.rms_dbfs,
+        stats.render_ms,
+        stats.realtime_factor
     );
 }
 
@@ -493,7 +571,8 @@ fn cmd_render_smoke(out_wav: &str) -> Result<(), String> {
     engine.load_stream(stream);
     let pcm = engine.render_stream_i16(2200.0);
     write_mono_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &pcm).map_err(|e| e.to_string())?;
-    report_audio_stats("smoke-osc", &pcm, out_wav);
+    let stats = RenderStats::from_pcm_i16(DEFAULT_SAMPLE_RATE, &pcm, 0.001);
+    report_audio_stats("smoke-osc", &stats, out_wav);
     Ok(())
 }
 
@@ -504,6 +583,8 @@ fn main() -> ExitCode {
             cmd_info();
             Ok(())
         }
+        Some("g2p") => cmd_g2p(&args[2..]),
+        Some("list-voices") => cmd_list_voices(&args[2..]),
         Some("inspect-vsqx") => match args.get(2) {
             Some(path) => cmd_inspect_vsqx(path),
             None => Err("missing <project.vsqx>".into()),

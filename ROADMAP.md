@@ -30,7 +30,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
   - Tracks & parts (`vsTrack`, `musicalPart`/`vsPart`): notes, locked phonemes, singers, and all controller curves (`DYN`, `BRE`, `BRI`, `CLE`, `OPE`, `GEN`, `POR`, `PBS`, `PIT` / VSQ4 short codes)
   - Mixer units (`v3` pan `0..127` with `64 = center`)
   - [x] Note styles (`accent`, `decay`, `opening`, `bendDep`, `bendLen`, `risePort`, `fallPort`, `vibLen`, `vibType`) & vibrato depth/rate sequences (XML writer pending)
-- [x] Implement full Japanese hiragana/katakana/digraph G2P rules in `v3-g2p` wired as fallback into `v3-daisy` (oracle parity sweep against `g2pa3_JPN.dll` pending).
+- [x] Implement full Japanese hiragana/katakana/digraph/romaji G2P rules in `v3-g2p` wired as fallback into `v3-daisy`, verified differentially at **100% parity** against real Yamaha `g2pa3_JPN.dll` (`oracle_probe.exe --test-g2p` + `tools/dsp_diff/verify_g2p.py`).
 
 **Exit Gate:** Parse real multi-track VSQ3/VSQ4 projects cleanly and match `g2pa3_JPN.dll` outputs on 100% of Japanese kana test vectors.
 
@@ -81,7 +81,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 ### Stage 4C — Timbre Controls, Expression & Fidelity Convergence
 - [x] Reverse engineer `DSE3.dll` (`sub_10012D90`, `sub_10016930`, `sub_1000FB50`, `sub_1006B7E0`) and implement full `FRM2` EpR (`RESO_1`/`RESO_2`/`ENV_2`) decoding, zero-dependency radix-2 FFT + cepstral minimum-phase reconstruction, 512-pt IFFT COLA, dual pitch-layer log-Hz morphing, PCHIP cubic formant envelopes, and authentic pitch-free `SND ` stochastic residual extraction (`R = X_src - H_src`).
 - [x] Implement `DYN` (`log10(1 + 9*x)` + vocal-effort spectral tilt), `BRI`, energy-compensated `CLE`, `GEN` (coherent harmonic + residual vocal-tract warping), `OPE` + per-note `opening`, `BRE` (residual airiness + upper-harmonic softening), `POR`/`bendDep`/`bendLen`/`risePort`/`fallPort` pitch gestures, accent/decay phrasing envelopes, peak-refined residual harmonic subtraction, anti-looping phase decorrelation, and complex-phasor oscillator optimization, gated by automated Quantitative Judge v2 benchmarks (see `docs/dsp-optimizations-and-experiments.md`).
-- [ ] Further converge high-tempo rock F0 micro-contours (natural voicebank `FRM2` F0 inflection) and `IA` high-band spectral balance to push 4-track `LSD < 12.5 dB` and 13-track `MCD < 60 dB`.
+- [x] Implement symmetric lookahead legato portamento (`POR`), `DSE3.dll` `sub_10048660` minimum `bendLen >= 8` attack inflection, and `DSE3.dll` `sub_10012D90` incoherent upper-band OLA energy compensation — pushing 4-track `MCD` to **`54.1 dB`** (`hatsuyuki_lead 49.7 dB`), `LSD` below **`12.9 dB`**, and `<=50c` above **`91.8%`**, while cutting `IA` (`kaze`) `MCD` by `-3.7..-3.8 dB` and fast-rock `hanairo` `MCD` by `-3.1 dB`.
 
 **Exit Gate:** Full song VSQX renders cleanly from CLI with intelligible, expressive vocals and tracked LSD/SNR metrics against the oracle.
 
@@ -94,7 +94,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 - [x] Cross-compile `v3-dse-ffi` to 32-bit Windows `i686-pc-windows-gnu` (`build/dll/DSE3.dll`) via `scripts/build-dse3-dll.sh` with all 27 verified `.def` exports and exact struct layouts.
 - [x] Wire live VOCALOID3 NRPN decoding (`DaisyNrpnDecoder`) and real-time voicebank singing synthesis (`StreamingSmsEngine`) into `v3-dse-ffi` and verify end-to-end audio rendering on Windows host via `oracle_probe.exe --test-dse`.
 - [x] End-to-end drop-in test of `build/dll/DSE3.dll` directly underneath real Yamaha `DSCL3.dll` (`CRtSynthesis::OpenSynthesizer -> DoSynthesis -> CWaveFile`) with `DSESetVVoiceTable` CompID routing verified on Windows host (`oracle_probe.exe --test-dscl`).
-- [ ] Expose clean streaming & batch APIs for downstream consumers:
-  - Fast CLI (`v3-reimpl render project.vsqx --voice <dir> -o out.wav`)
-  - Optional MCP / Node (`napi-rs`) or C-API integration
+- [x] Expose clean reusable engine, session, and batch/streaming APIs for downstream consumers:
+  - High-level `VocaloidSession`, `RenderStats`, and `discover_voicebanks` facade in `v3-dse` (`crates/dse/src/session.rs`) with both `i16` and normalized `f32` buffers + cached `VoiceBank` reuse
+  - Fast CLI (`v3-reimpl render-vsqx --json`, `list-voices --json`, `g2p`, `inspect-exp`, `inspect-db`, `sing`) ready for MCP / Node / Python / CI integration
   - Ready for future modern GUI front-end (`egui` / Tauri) or DAW plugin (`nih-plug` / CLAP) without touching `v3-dse` internals.

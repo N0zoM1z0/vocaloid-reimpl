@@ -44,6 +44,7 @@ impl XmlElement {
 /// Parse an XML document into its root [`XmlElement`].
 pub fn parse_xml(input: &str) -> Result<XmlElement, V3Error> {
     let mut parser = Parser {
+        src_str: input,
         src: input.as_bytes(),
         pos: 0,
     };
@@ -52,14 +53,16 @@ pub fn parse_xml(input: &str) -> Result<XmlElement, V3Error> {
 }
 
 struct Parser<'a> {
+    src_str: &'a str,
     src: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
+    #[inline]
     fn rest(&self) -> &'a str {
-        // Safe because we only advance on ASCII/UTF-8 character boundaries.
-        std::str::from_utf8(&self.src[self.pos..]).unwrap_or("")
+        // Safe because `src_str` is already valid UTF-8 and we only advance on char boundaries.
+        &self.src_str[self.pos..]
     }
 
     fn starts_with(&self, s: &str) -> bool {

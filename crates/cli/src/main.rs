@@ -6,7 +6,8 @@
 use std::env;
 use std::process::ExitCode;
 use v3_core::{
-    DEFAULT_SAMPLE_RATE, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, TempoEvent, write_mono_wav_i16,
+    DEFAULT_SAMPLE_RATE, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, NoteStyle, TempoEvent,
+    write_mono_wav_i16,
 };
 use v3_daisy::{compile_musical_part, compile_project_track};
 use v3_dbm::{DdbChunk, DdbReader, DdiChunk, DdiFile, VvdMetadata, discover_voicebank_bundle};
@@ -299,6 +300,7 @@ fn cmd_sing(args: &[String]) -> Result<(), String> {
             lyric: (*ph).to_string(),
             phonemes: (*ph).to_string(),
             phoneme_locked: true,
+            style: NoteStyle::default(),
         });
     }
 
@@ -416,6 +418,7 @@ fn cmd_render_smoke(out_wav: &str) -> Result<(), String> {
                 lyric: "あ".into(),
                 phonemes: "a".into(),
                 phoneme_locked: true,
+                style: NoteStyle::default(),
             },
             NoteEvent {
                 tick: 480,
@@ -425,6 +428,7 @@ fn cmd_render_smoke(out_wav: &str) -> Result<(), String> {
                 lyric: "い".into(),
                 phonemes: "i".into(),
                 phoneme_locked: true,
+                style: NoteStyle::default(),
             },
             NoteEvent {
                 tick: 960,
@@ -434,6 +438,7 @@ fn cmd_render_smoke(out_wav: &str) -> Result<(), String> {
                 lyric: "ら".into(),
                 phonemes: "4 a".into(),
                 phoneme_locked: true,
+                style: NoteStyle::default(),
             },
         ],
         controls: vec![],

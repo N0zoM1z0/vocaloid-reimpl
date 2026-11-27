@@ -3,7 +3,7 @@
 //! Mirrors the compilation responsibilities of `DSCL3.dll`
 //! (`CxDaisyMidiFile::EncodeMusicalPart` -> `CDaisyMidiBuffer` + `tagSequenceTimeMap`).
 
-use v3_core::{ControlKind, MidiNote, TempoEvent, Tick};
+use v3_core::{ControlKind, MidiNote, NoteStyle, TempoEvent, Tick};
 use v3_vsqx::{MusicalPart, VsqxProject};
 
 /// Timestamped synthesis event consumed by the DSE engine.
@@ -15,6 +15,7 @@ pub enum DaisyEvent {
         note: MidiNote,
         velocity: u8,
         phonemes: String,
+        style: NoteStyle,
     },
     ControlChange {
         time_ms: f64,
@@ -136,6 +137,7 @@ pub fn compile_musical_part(
             note: note.note,
             velocity: note.velocity,
             phonemes: note.phonemes.clone(),
+            style: note.style.clone(),
         });
     }
 
@@ -216,6 +218,7 @@ mod tests {
                 lyric: "あ".into(),
                 phonemes: "a".into(),
                 phoneme_locked: true,
+                style: NoteStyle::default(),
             }],
             controls: vec![],
         };

@@ -59,6 +59,36 @@ pub struct ControlPoint {
     pub value: i32,
 }
 
+/// Expressive per-note style attributes (`<noteStyle>` in VSQ3 / `<nStyle>` in VSQ4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteStyle {
+    pub accent: u8,
+    pub decay: u8,
+    pub opening: u8,
+    /// Vibrato length as percentage of note duration (`0..=100`).
+    pub vib_len: u8,
+    /// Vibrato preset type (`0` = none, `1..=16` = VOCALOID vibrato presets).
+    pub vib_type: u8,
+    /// Normalized vibrato depth envelope `(pos_nrm_0_to_65536, value_0_to_127)`.
+    pub vib_dep: Vec<(u32, u8)>,
+    /// Normalized vibrato rate envelope `(pos_nrm_0_to_65536, value_0_to_127)`.
+    pub vib_rate: Vec<(u32, u8)>,
+}
+
+impl Default for NoteStyle {
+    fn default() -> Self {
+        Self {
+            accent: 50,
+            decay: 50,
+            opening: 127,
+            vib_len: 0,
+            vib_type: 0,
+            vib_dep: Vec::new(),
+            vib_rate: Vec::new(),
+        }
+    }
+}
+
 /// A single vocal note event inside a musical part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteEvent {
@@ -69,6 +99,7 @@ pub struct NoteEvent {
     pub lyric: String,
     pub phonemes: String,
     pub phoneme_locked: bool,
+    pub style: NoteStyle,
 }
 
 /// A tempo change event in the master track.

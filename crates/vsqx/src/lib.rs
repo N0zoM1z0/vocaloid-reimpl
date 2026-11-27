@@ -7,8 +7,8 @@ pub mod xml;
 use std::fs;
 use std::path::Path;
 use v3_core::{
-    ControlKind, ControlPoint, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, TempoEvent, Tick,
-    TimeSignature, V3Error,
+    ControlKind, ControlPoint, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, NoteStyle, TempoEvent,
+    Tick, TimeSignature, V3Error,
 };
 use xml::{XmlElement, parse_xml};
 
@@ -284,6 +284,11 @@ fn parse_musical_part(el: &XmlElement) -> MusicalPart {
         let ph_el = n.child("phnms").or_else(|| n.child("p"));
         let phonemes = ph_el.map(|e| e.text.clone()).unwrap_or_default();
         let phoneme_locked = ph_el.and_then(|e| e.attr("lock")) == Some("1");
+        let style = n
+            .child("noteStyle")
+            .or_else(|| n.child("nStyle"))
+            .map(parse_note_style)
+            .unwrap_or_default();
         notes.push(NoteEvent {
             tick,
             duration,
@@ -292,6 +297,7 @@ fn parse_musical_part(el: &XmlElement) -> MusicalPart {
             lyric,
             phonemes,
             phoneme_locked,
+            style,
         });
     }
     notes.sort_by_key(|n| n.tick);
@@ -304,6 +310,44 @@ fn parse_musical_part(el: &XmlElement) -> MusicalPart {
         notes,
         controls,
     }
+}
+
+fn parse_note_style(el: &XmlElement) -> NoteStyle {
+    let mut st = NoteStyle::default();
+    for attr in el.children_named("attr").chain(el.children_named("v")) {
+        let Some(id) = attr.attr("id") else {
+            continue;
+        };
+        let Ok(val) = attr.text.trim().parse::<u8>() else {
+            continue;
+        };
+        match id {
+            "accent" => st.accent = val,
+            "decay" => st.decay = val,
+            "opening" => st.opening = val,
+            "vibLen" => st.vib_len = val,
+            "vibType" => st.vib_type = val,
+            _ => {}
+        }
+    }
+    for seq in el.children_named("seqAttr") {
+        let Some(id) = seq.attr("id") else {
+            continue;
+        };
+        let mut pts = Vec::new();
+        for elem in seq.children_named("elem") {
+            let pos = parse_u32(elem.child_text("posNrm")).unwrap_or(0);
+            let val = parse_u8(elem.child_text("elv")).unwrap_or(64);
+            pts.push((pos, val));
+        }
+        pts.sort_by_key(|&(p, _)| p);
+        match id {
+            "vibDep" => st.vib_dep = pts,
+            "vibRate" => st.vib_rate = pts,
+            _ => {}
+        }
+    }
+    st
 }
 
 fn parse_control_kind(id: &str) -> Option<ControlKind> {

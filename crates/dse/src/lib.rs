@@ -176,6 +176,7 @@ impl StepSynthesizer for DseEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v3_core::NoteStyle;
 
     #[test]
     fn renders_non_silent_smoke_tone() {
@@ -188,6 +189,7 @@ mod tests {
                 note: MidiNote(69),
                 velocity: 100,
                 phonemes: "a".into(),
+                style: NoteStyle::default(),
             }],
         });
         let pcm = engine.render_stream_i16(250.0);

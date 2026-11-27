@@ -9,7 +9,7 @@ use v3_core::{
     DEFAULT_SAMPLE_RATE, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, TempoEvent, write_mono_wav_i16,
 };
 use v3_daisy::compile_musical_part;
-use v3_dbm::{FileMagic, discover_voicebank_bundle};
+use v3_dbm::{DdbChunk, DdbReader, DdiChunk, DdiFile, VvdMetadata, discover_voicebank_bundle};
 use v3_dse::{DseEngine, DseStaticConfig};
 use v3_g2p::{JapanesePhonemizer, Phonemizer};
 use v3_vsqx::{MusicalPart, inspect_vsqx_file};
@@ -20,7 +20,7 @@ fn print_usage() {
          USAGE:\n\
            v3-reimpl info\n\
            v3-reimpl inspect-vsqx <project.vsqx>\n\
-           v3-reimpl inspect-db <voicebank-compid-dir>\n\
+           v3-reimpl inspect-db <voicebank-compid-dir> [--tree] [--unit <phoneme>]\n\
            v3-reimpl render-smoke <output.wav>"
     );
 }
@@ -48,27 +48,151 @@ fn cmd_inspect_vsqx(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_inspect_db(dir: &str) -> Result<(), String> {
-    let bundle = discover_voicebank_bundle(dir).map_err(|e| e.to_string())?;
-    println!("root : {}", bundle.root_dir.display());
-    for (label, path, bytes) in [
-        ("vvd", &bundle.vvd_path, bundle.vvd_bytes),
-        ("ddi", &bundle.ddi_path, bundle.ddi_bytes),
-        ("ddb", &bundle.ddb_path, bundle.ddb_bytes),
-    ] {
-        match path {
-            Some(p) => {
-                let magic = FileMagic::read_prefix(p, 16).map_err(|e| e.to_string())?;
-                println!(
-                    "{label:4} : {} ({bytes} bytes) magic={:02x?} ascii=\"{}\"",
-                    p.display(),
-                    magic.bytes,
-                    magic.ascii_preview
-                );
-            }
-            None => println!("{label:4} : <not found>"),
+fn print_tree(node: &DdiChunk, depth: usize, max_depth: usize) {
+    let indent = "  ".repeat(depth);
+    let label = if node.name.is_empty() {
+        "<unnamed>".to_string()
+    } else {
+        format!("{:?}", node.name)
+    };
+    let frames_info = node
+        .part_meta
+        .as_ref()
+        .map(|m| format!(" frames={}", m.frame_offsets.len()))
+        .unwrap_or_default();
+    println!(
+        "{indent}[{}] {label} (children={}{frames_info})",
+        node.tag_str(),
+        node.children.len()
+    );
+    if depth < max_depth {
+        for child in &node.children {
+            print_tree(child, depth + 1, max_depth);
         }
     }
+}
+
+fn cmd_inspect_db(args: &[String]) -> Result<(), String> {
+    let dir = args
+        .first()
+        .ok_or_else(|| "missing <voicebank-compid-dir>".to_string())?;
+    let mut show_tree = false;
+    let mut unit_query: Option<&str> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tree" => show_tree = true,
+            "--unit" => {
+                i += 1;
+                unit_query = Some(
+                    args.get(i)
+                        .map(String::as_str)
+                        .ok_or_else(|| "missing value after --unit".to_string())?,
+                );
+            }
+            other => return Err(format!("unknown inspect-db option: {other}")),
+        }
+        i += 1;
+    }
+
+    let bundle = discover_voicebank_bundle(dir).map_err(|e| e.to_string())?;
+    println!("root       : {}", bundle.root_dir.display());
+
+    if let Some(vvd_path) = &bundle.vvd_path {
+        let vvd = VvdMetadata::from_file(vvd_path).map_err(|e| e.to_string())?;
+        println!("voice name : {}", vvd.voice_name);
+        println!("voice id   : {}", vvd.voice_id);
+        println!("vvd format : {} ({})", vvd.format, vvd.id);
+    }
+
+    let Some(ddi_path) = &bundle.ddi_path else {
+        println!("ddi        : <not found>");
+        return Ok(());
+    };
+
+    let ddi = DdiFile::from_file(ddi_path).map_err(|e| e.to_string())?;
+    let stats = ddi.stats();
+    println!(
+        "ddi        : {} (ver={}, parsed {}/{} bytes, rem={})",
+        ddi_path.display(),
+        ddi.db_version,
+        ddi.bytes_consumed,
+        ddi.total_bytes,
+        ddi.total_bytes.saturating_sub(ddi.bytes_consumed)
+    );
+    println!("signature  : {}", ddi.signature);
+    println!(
+        "dictionary : {} phonemes, {} groups",
+        ddi.dictionary.phonemes.len(),
+        ddi.dictionary.groups.len()
+    );
+    println!(
+        "index tree : chunks={}, ARTp/x={}, STAp={}, note={}, VIBp={}, TMM={}, frame_refs={}",
+        stats.total_chunks,
+        stats.articulation_parts,
+        stats.stationary_parts,
+        stats.note_parts,
+        stats.vibrato_parts,
+        stats.timbre_models,
+        stats.total_frame_refs
+    );
+
+    if show_tree {
+        println!("\n--- DDI Tree (depth <= 2) ---");
+        print_tree(&ddi.root, 0, 2);
+    }
+
+    if let Some(query) = unit_query {
+        let matches = ddi.find_parts_matching(query);
+        println!("\n--- Units matching {:?} (total={}) ---", query, matches.len());
+        let mut ddb = match &bundle.ddb_path {
+            Some(p) => Some(DdbReader::open(p).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        for (path_str, part) in matches.iter().take(5) {
+            let meta = part.part_meta.as_ref().expect("part_meta present");
+            println!(
+                "  {} [{}] frames={} first_off=0x{:x}",
+                path_str,
+                part.tag_str(),
+                meta.frame_offsets.len(),
+                meta.frame_offsets[0]
+            );
+            if let Some(reader) = ddb.as_mut() {
+                let mid = meta.frame_offsets[meta.frame_offsets.len() / 2];
+                match reader.read_chunk_at(mid).map_err(|e| e.to_string())? {
+                    DdbChunk::Frm2(frm) => {
+                        let harm = frm.active_harmonics();
+                        let top3: Vec<String> = harm
+                            .iter()
+                            .take(3)
+                            .map(|(f, a, p)| format!("({f:.1}Hz, {a:.1}dB, {p:.2}rad)"))
+                            .collect();
+                        println!(
+                            "    mid FRM2 @ 0x{mid:x}: sz={} F0={:?} Hz, active_harm={}, top3=[{}]",
+                            frm.chunk_size,
+                            frm.f0_hz,
+                            harm.len(),
+                            top3.join(", ")
+                        );
+                    }
+                    DdbChunk::Snd(snd) => {
+                        println!(
+                            "    mid SND  @ 0x{mid:x}: sr={} Hz, ch={}, samples={}",
+                            snd.sample_rate,
+                            snd.channels,
+                            snd.samples.len()
+                        );
+                    }
+                    DdbChunk::Unknown { tag, size } => {
+                        println!("    mid chunk @ 0x{mid:x}: tag={tag:?} sz={size}");
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -141,10 +265,7 @@ fn main() -> ExitCode {
             Some(path) => cmd_inspect_vsqx(path),
             None => Err("missing <project.vsqx>".into()),
         },
-        Some("inspect-db") => match args.get(2) {
-            Some(dir) => cmd_inspect_db(dir),
-            None => Err("missing <voicebank-compid-dir>".into()),
-        },
+        Some("inspect-db") => cmd_inspect_db(&args[2..]),
         Some("render-smoke") => match args.get(2) {
             Some(out) => cmd_render_smoke(out),
             None => Err("missing <output.wav>".into()),

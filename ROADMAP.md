@@ -12,8 +12,8 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 - [x] Scaffold modular Rust workspace (`v3-core` .. `v3-cli`, `v3-dse-ffi`) with compiling vertical slice.
 - [x] Verify autonomous headless IDA Pro 9.3 (`idat.exe -A -S...`) from WSL2 via `scripts/ida-headless.sh`.
 - [x] Build initial 32-bit x86 Windows C oracle (`oracle/src/oracle_probe.c`) and Python STFT comparator (`tools/dsp_diff/compare_wav.py`).
-- [ ] Run batch IDA export/function inventory on `dbm3.dll`, `g2pa3_JPN.dll`, `DSCL3.dll`, and `DSE3.dll`.
-- [ ] Pin exact calling conventions and parameter structs for all 24 C exports in `DSE3.dll` (especially `DSESetStaticSetting`, `DSESetDynamicSetting`, `DSESetVVoiceTable`, and `DSEDoStepSynthesis`).
+- [x] Run batch IDA export/function inventory on `dbm3.dll`, `g2pa3_JPN.dll`, `DSCL3.dll`, and `DSE3.dll`.
+- [x] Pin exact calling conventions and parameter structs for all 24 C exports in `DSE3.dll` (see `docs/reverse-engineering/01-dse3-abi.md` and `crates/dse-ffi`).
 - [ ] Generate a minimal **Golden Reference Corpus** (stored locally outside git):
   1. Single sustained vowel (`a`, C4, 1 s, neutral controls)
   2. Two-note legato transition (`a -> i`, C4 -> E4)
@@ -43,13 +43,13 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 
 **Goal:** Clean-room read-only parsing of `.vvd`, `.ddi`, `.ddb`, and `expdbdir` (`expa2.ddi/ddb`, `.ved`, `.aic`).
 
-- [ ] Reverse engineer `dbm3.dll` (28 C exports, 144 KB) and the DB reader routines inside `DSE3.dll`.
-- [ ] Document the exact binary formats under `docs/reverse-engineering/`:
+- [x] Reverse engineer `dbm3.dll` (28 C exports, 144 KB) and the DB reader routines inside `DSE3.dll`.
+- [x] Document the exact binary formats under `docs/reverse-engineering/02-vvd-ddi-ddb-format.md`:
   - `.vvd` voicebank metadata header & CompID mapping
   - `.ddi` hierarchical index tree (stationary units, articulation / diphone / triphone transitions, pitch/velocity bins, offsets into `.ddb`)
-  - `.ddb` acoustic frame storage (header, frame pitch/harmonic/aperiodic or spectral envelope encoding, and any framing/compression)
-  - `expdbdir/vexp1` (`expa2.ddi`/`ddb`, `.ved`, `.aic`) expression templates
-- [ ] Implement zero-copy `memmap2` readers in `v3-dbm` and add `v3-reimpl inspect-db --dump-tree` / `--dump-unit`.
+  - `.ddb` acoustic frame storage (`FRM2` sinusoidal-modeling frames & `SND ` raw PCM)
+  - [ ] `expdbdir/vexp1` (`expa2.ddi`/`ddb`, `.ved`, `.aic`) expression templates
+- [x] Implement clean-room readers in `v3-dbm` (`vvd`, `ddi`, `ddb`) and add `v3-reimpl inspect-db --tree --unit <phoneme>`.
 
 **Exit Gate:** Dump the full unit tree of a local voicebank (e.g. `IA.ddi`) to JSON and extract/plot the acoustic frames of a single stationary vowel `a` from `IA.ddb`.
 

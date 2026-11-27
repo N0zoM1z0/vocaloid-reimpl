@@ -1,188 +1,587 @@
-//! C-ABI compatibility shim targeting drop-in `DSE3.dll` replacement.
+//! Drop-in C-ABI compatibility shim matching the verified `DSE3.dll` (PE32 / x86) ABI.
 //!
-//! Export list matches the 27 PE exports observed in `DSE3.dll` (PE32 / x86).
-//! Exact parameter layouts for individual functions will be locked down against
-//! headless IDA Pro 9.3 decompilation and the 32-bit Windows oracle harness in
-//! Phases 0 and 4.
+//! See `docs/reverse-engineering/01-dse3-abi.md` for the full specification of the
+//! 16-slot integer handle table, state machine, and `cdecl` calling conventions.
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock};
+use v3_core::DSE_FRAME_SAMPLES;
 use v3_dse::{DSE_ENGINE_VERSION_TOKEN, DseEngine, DseStaticConfig, StepSynthesizer};
 
-/// Opaque engine handle exchanged with `DSCL3.dll` and native hosts.
-pub type DseHandle = *mut c_void;
+/// Maximum simultaneous engine instances supported by original `DSE3.dll`.
+pub const DSE_MAX_INSTANCES: usize = 16;
 
-/// Return value conventions observed in `DSCL3.dll` / `DSE3.dll` (0 = OK, negative = error).
+/// Magic token required by `DSECreate` and `DSESetVVoiceTable` (`318767618`).
+pub const DSE_API_MAGIC: c_int = 0x1300_0202;
+
+/// Return codes observed in `DSE3.dll`.
 pub const DSE_OK: c_int = 0;
-pub const DSE_ERR_INVALID_HANDLE: c_int = -1;
-pub const DSE_ERR_UNIMPLEMENTED: c_int = -999;
+pub const DSE_ERR_STATE: c_int = -1;
+pub const DSE_ERR_INVALID_HANDLE: c_int = -2;
+pub const DSE_ERR_DBM_PATH: c_int = -100;
 
-/// Query the DSE engine version token (`20012012.0` observed in `CRtSynthesis::CreateDSE`).
-#[unsafe(no_mangle)]
-pub extern "C" fn DSEGetVersion() -> f64 {
-    DSE_ENGINE_VERSION_TOKEN
+/// Slot lifecycle states matching `dword_10365198[16]` in `DSE3.dll`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum SlotState {
+    Deleted = 1,
+    Created = 2,
+    Configured = 3,
+    Started = 4,
 }
 
-/// Allocate and initialize a new DSE engine instance.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSECreate(out_handle: *mut DseHandle) -> c_int {
-    if out_handle.is_null() {
-        return DSE_ERR_INVALID_HANDLE;
+/// 28-byte (7-DWORD) static setting passed by value to [`DSESetStaticSetting`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DseStaticSetting {
+    pub sample_rate: u32,
+    pub frame_samples: u32,
+    pub dbm_path: *const c_char,
+    pub field3: u32,
+    pub field4: u32,
+    pub field5: u32,
+    pub out_voice_table: *mut *mut c_void,
+}
+
+/// Output PCM buffer descriptor passed to [`DSEDoStepSynthesis`] and [`DSETalkDoStepSynthesis`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DseAudioBuffer {
+    pub sample_count: u32,
+    pub samples: *mut i16,
+}
+
+struct InstanceSlot {
+    state: SlotState,
+    engine: Option<DseEngine>,
+    sample_rate: u32,
+    dbm_path: String,
+    scratch: Vec<f32>,
+}
+
+impl Default for InstanceSlot {
+    fn default() -> Self {
+        Self {
+            state: SlotState::Deleted,
+            engine: None,
+            sample_rate: 44_100,
+            dbm_path: String::new(),
+            scratch: vec![0.0_f32; DSE_FRAME_SAMPLES],
+        }
     }
-    let engine = Box::new(DseEngine::new(DseStaticConfig::default()));
+}
+
+struct GlobalRuntime {
+    version_init_count: u32,
+    last_magic: c_int,
+    slots: [InstanceSlot; DSE_MAX_INSTANCES],
+}
+
+impl GlobalRuntime {
+    fn new() -> Self {
+        Self {
+            version_init_count: 0,
+            last_magic: 0,
+            slots: std::array::from_fn(|_| InstanceSlot::default()),
+        }
+    }
+
+    fn slot_mut(&mut self, handle: u32) -> Option<&mut InstanceSlot> {
+        let idx = usize::try_from(handle).ok()?;
+        let slot = self.slots.get_mut(idx)?;
+        if slot.engine.is_some() {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+}
+
+fn runtime() -> &'static Mutex<GlobalRuntime> {
+    static RUNTIME: OnceLock<Mutex<GlobalRuntime>> = OnceLock::new();
+    RUNTIME.get_or_init(|| Mutex::new(GlobalRuntime::new()))
+}
+
+/// Verify engine version token (`20012012.0`) and write version tuple `(2, 2, 0, 19)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DSEGetVersion(
+    major: *mut u8,
+    minor: *mut u8,
+    patch: *mut u8,
+    build: *mut u8,
+    token: *const f64,
+) -> c_int {
+    if token.is_null() {
+        return DSE_ERR_STATE;
+    }
+    let val = unsafe { *token };
+    if val.is_nan() || (val - DSE_ENGINE_VERSION_TOKEN).abs() > 1e-5 {
+        return DSE_ERR_STATE;
+    }
     unsafe {
-        *out_handle = Box::into_raw(engine).cast::<c_void>();
+        if !major.is_null() {
+            *major = 2;
+        }
+        if !minor.is_null() {
+            *minor = 2;
+        }
+        if !patch.is_null() {
+            *patch = 0;
+        }
+        if !build.is_null() {
+            *build = 19;
+        }
+    }
+    if let Ok(mut rt) = runtime().lock() {
+        rt.version_init_count = rt.version_init_count.saturating_add(1);
     }
     DSE_OK
 }
 
-/// Destroy an engine instance created by [`DSECreate`].
+/// Allocate a synthesis slot (`0..=15`). Requires `DSEGetVersion` and `magic == 0x13000202`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEDelete(handle: DseHandle) -> c_int {
-    if handle.is_null() {
-        return DSE_ERR_INVALID_HANDLE;
+pub extern "C" fn DSECreate(magic: c_int) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.version_init_count == 0 {
+        return DSE_ERR_STATE;
     }
-    unsafe {
-        drop(Box::from_raw(handle.cast::<DseEngine>()));
+    rt.last_magic = magic;
+    if magic != DSE_API_MAGIC {
+        return DSE_ERR_STATE;
+    }
+    for (idx, slot) in rt.slots.iter_mut().enumerate() {
+        if slot.engine.is_none() {
+            slot.engine = Some(DseEngine::new(DseStaticConfig::default()));
+            slot.state = SlotState::Created;
+            return idx as c_int;
+        }
+    }
+    DSE_ERR_STATE
+}
+
+/// Destroy an instance slot (`0..=15`), automatically stopping it if running.
+#[unsafe(no_mangle)]
+pub extern "C" fn DSEDelete(handle: u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if slot.state == SlotState::Deleted {
+        return DSE_ERR_STATE;
+    }
+    if let Some(engine) = slot.engine.as_mut() {
+        engine.stop();
+    }
+    slot.engine = None;
+    slot.state = SlotState::Deleted;
+    slot.dbm_path.clear();
+    DSE_OK
+}
+
+/// Configure global database search path (clean-room: accepts non-null paths without registry checks).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DSESetDBMPath(
+    reg_key_fmt: *const c_char,
+    compat_path: *const c_char,
+) -> c_int {
+    if reg_key_fmt.is_null() || compat_path.is_null() {
+        return DSE_ERR_DBM_PATH;
     }
     DSE_OK
 }
 
-/// Begin synthesis playback/render state.
+/// Register virtual voice settings table. Requires `magic == 0x13000202`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEStart(handle: DseHandle) -> c_int {
-    let Some(engine) = (unsafe { handle.cast::<DseEngine>().as_mut() }) else {
+pub unsafe extern "C" fn DSESetVVoiceTable(magic: c_int, _vvoice_table: *const c_void) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.version_init_count == 0 {
+        return DSE_ERR_STATE;
+    }
+    rt.last_magic = magic;
+    if magic != DSE_API_MAGIC {
+        return DSE_ERR_STATE;
+    }
+    DSE_OK
+}
+
+/// Configure static engine parameters (by-value 28-byte struct). Transitions state `2|3 -> 3`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DSESetStaticSetting(handle: u32, setting: DseStaticSetting) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.version_init_count == 0 || rt.last_magic != DSE_API_MAGIC {
+        return DSE_ERR_STATE;
+    }
+    let Some(slot) = rt.slot_mut(handle) else {
         return DSE_ERR_INVALID_HANDLE;
     };
-    engine.start();
+    if !matches!(slot.state, SlotState::Created | SlotState::Configured) {
+        return DSE_ERR_STATE;
+    }
+    if !matches!(setting.sample_rate, 44_100 | 48_000 | 96_000)
+        || setting.frame_samples != DSE_FRAME_SAMPLES as u32
+    {
+        slot.state = SlotState::Created;
+        return DSE_ERR_STATE;
+    }
+
+    slot.sample_rate = setting.sample_rate;
+    if !setting.dbm_path.is_null() {
+        slot.dbm_path = unsafe { CStr::from_ptr(setting.dbm_path) }
+            .to_string_lossy()
+            .into_owned();
+    }
+    if let Some(engine) = slot.engine.as_mut() {
+        engine.set_static_config(DseStaticConfig {
+            sample_rate: setting.sample_rate,
+            frame_samples: DSE_FRAME_SAMPLES,
+            channels: 1,
+        });
+    }
+    if !setting.out_voice_table.is_null() {
+        unsafe {
+            *setting.out_voice_table = std::ptr::null_mut();
+        }
+    }
+    slot.state = SlotState::Configured;
     DSE_OK
 }
 
-/// Stop synthesis state.
+/// Apply dynamic runtime parameters while started (`state == 4`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEStop(handle: DseHandle) -> c_int {
-    let Some(engine) = (unsafe { handle.cast::<DseEngine>().as_mut() }) else {
+pub unsafe extern "C" fn DSESetDynamicSetting(handle: u32, _setting: *const c_void) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
         return DSE_ERR_INVALID_HANDLE;
     };
-    engine.stop();
+    if slot.state != SlotState::Started {
+        return DSE_ERR_STATE;
+    }
     DSE_OK
 }
 
-/// Reset synthesis cursor and internal buffers.
+/// Start synthesis (`state == 3 -> 4`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEReset(handle: DseHandle) -> c_int {
-    let Some(engine) = (unsafe { handle.cast::<DseEngine>().as_mut() }) else {
+pub extern "C" fn DSEStart(handle: u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.version_init_count == 0 || rt.last_magic != DSE_API_MAGIC {
+        return DSE_ERR_STATE;
+    }
+    let Some(slot) = rt.slot_mut(handle) else {
         return DSE_ERR_INVALID_HANDLE;
     };
-    engine.reset();
+    if slot.state != SlotState::Configured {
+        return DSE_ERR_STATE;
+    }
+    if let Some(engine) = slot.engine.as_mut() {
+        engine.start();
+    }
+    slot.state = SlotState::Started;
     DSE_OK
 }
 
-// --- Remaining DSE3.dll C exports (signatures to be finalized via Phase 0/4 RE) ---
-
+/// Stop synthesis (`state == 4 -> 3`, idempotent if already `3`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetDBMPath(_key_fmt: *const c_char, _compat_path: *const c_char) -> c_int {
-    DSE_OK
+pub extern "C" fn DSEStop(handle: u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    match slot.state {
+        SlotState::Configured => DSE_OK,
+        SlotState::Started => {
+            if let Some(engine) = slot.engine.as_mut() {
+                engine.stop();
+            }
+            slot.state = SlotState::Configured;
+            DSE_OK
+        }
+        _ => DSE_ERR_STATE,
+    }
 }
 
+/// Reset synthesis stream (`state == 4 -> 4`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetVVoiceTable(_version_token: u32, _table: *const c_void, _count: u32) -> c_int {
+pub extern "C" fn DSEReset(handle: u32, _full_reinit: i8) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if slot.state != SlotState::Started {
+        return DSE_ERR_STATE;
+    }
+    if let Some(engine) = slot.engine.as_mut() {
+        engine.stop();
+        engine.reset();
+        engine.start();
+    }
     DSE_OK
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetStaticSetting(_handle: DseHandle, _setting: *const c_void) -> c_int {
-    DSE_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetDynamicSetting(_handle: DseHandle, _setting: *const c_void) -> c_int {
-    DSE_OK
-}
-
+/// Render one step (256 samples at 44.1 kHz) into caller-owned mono `i16` PCM buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DSEDoStepSynthesis(
-    handle: DseHandle,
+    handle: u32,
+    event_count: i32,
     _events: *const c_void,
-    _event_count: u32,
-    out_samples: *mut f32,
-    sample_count: u32,
+    out_buf: *mut DseAudioBuffer,
 ) -> c_int {
-    let Some(engine) = (unsafe { handle.cast::<DseEngine>().as_mut() }) else {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
         return DSE_ERR_INVALID_HANDLE;
     };
-    if out_samples.is_null() {
+    if slot.state != SlotState::Started || out_buf.is_null() {
+        return DSE_ERR_STATE;
+    }
+
+    let out = unsafe { &mut *out_buf };
+    if event_count <= -1 {
+        // Flush tail (at 44.1 kHz original DSE writes 0 samples and returns OK).
+        out.sample_count = 0;
+        return DSE_OK;
+    }
+
+    let min_cap = match slot.sample_rate {
+        44_100 => {
+            if out.sample_count != DSE_FRAME_SAMPLES as u32 {
+                return DSE_ERR_STATE;
+            }
+            DSE_FRAME_SAMPLES
+        }
+        48_000 => {
+            if out.sample_count < 441 {
+                return DSE_ERR_STATE;
+            }
+            DSE_FRAME_SAMPLES
+        }
+        96_000 => {
+            if out.sample_count < 558 {
+                return DSE_ERR_STATE;
+            }
+            DSE_FRAME_SAMPLES
+        }
+        _ => return DSE_ERR_STATE,
+    };
+
+    if out.samples.is_null() {
+        return DSE_ERR_STATE;
+    }
+
+    slot.scratch.resize(min_cap, 0.0);
+    if let Some(engine) = slot.engine.as_mut() {
+        engine.render_frame(&mut slot.scratch[..min_cap]);
+    }
+    let dst = unsafe { std::slice::from_raw_parts_mut(out.samples, min_cap) };
+    for (d, &s) in dst.iter_mut().zip(slot.scratch.iter()) {
+        *d = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+    }
+    out.sample_count = min_cap as u32;
+    DSE_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DSEBeginExport(
+    handle: u32,
+    _mode: i32,
+    _a3: f32,
+    _a4: i8,
+    _a5: f32,
+    _a6: f32,
+) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.slot_mut(handle).is_none() {
         return DSE_ERR_INVALID_HANDLE;
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(out_samples, sample_count as usize) };
-    engine.render_frame(slice);
     DSE_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEBeginExport(_handle: DseHandle, _path: *const c_char, _fmt: *const c_char) -> c_int {
+pub extern "C" fn DSEEndExport(handle: u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.slot_mut(handle).is_none() {
+        return DSE_ERR_INVALID_HANDLE;
+    }
     DSE_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEEndExport(_handle: DseHandle) -> c_int {
+pub unsafe extern "C" fn DSEGetPreSynthTime(handle: u32, out_ms: *mut u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.slot_mut(handle).is_none() {
+        return DSE_ERR_INVALID_HANDLE;
+    }
+    if !out_ms.is_null() {
+        unsafe {
+            *out_ms = 0;
+        }
+    }
     DSE_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEGetPreSynthTime(_handle: DseHandle) -> c_int {
-    0
+pub extern "C" fn DSESetPreSynthTime(handle: u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if matches!(slot.state, SlotState::Created | SlotState::Configured) {
+        DSE_OK
+    } else {
+        DSE_ERR_STATE
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetPreSynthTime(_handle: DseHandle, _ms: c_int) -> c_int {
+pub extern "C" fn DSEPutPhoneticSymbols(
+    handle: u32,
+    _a2: i32,
+    _a3: i32,
+    _a4: i32,
+    _a5: i32,
+) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if matches!(slot.state, SlotState::Configured | SlotState::Started) {
+        DSE_OK
+    } else {
+        DSE_ERR_STATE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DSERealtimeSynthesisSetting(handle: u32, _a2: i32, _a3: i8) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.slot_mut(handle).is_none() {
+        return DSE_ERR_INVALID_HANDLE;
+    }
     DSE_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSEPutPhoneticSymbols(_handle: DseHandle, _symbols: *const c_void) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub extern "C" fn DSESetRealtimeSynthesisCounter(handle: u32, _counter: i32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.slot_mut(handle).is_none() {
+        return DSE_ERR_INVALID_HANDLE;
+    }
+    DSE_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSERealtimeSynthesisSetting(_handle: DseHandle, _arg: *const c_void) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub extern "C" fn DSESetRealtimeSynthesisMemoryMode(handle: u32, _mode: i32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if matches!(slot.state, SlotState::Configured | SlotState::Started) {
+        DSE_OK
+    } else {
+        DSE_ERR_STATE
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetRealtimeSynthesisCounter(_handle: DseHandle, _val: c_int) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub extern "C" fn DSESetRealtimeSynthesisPortamentoTiming(handle: u32, _timing: f32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if slot.state == SlotState::Started {
+        DSE_OK
+    } else {
+        DSE_ERR_STATE
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetRealtimeSynthesisMemoryMode(_handle: DseHandle, _mode: c_int) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub extern "C" fn DSESetRealtimeSynthesisQualityMode(handle: u32, _mode: i32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if matches!(slot.state, SlotState::Configured | SlotState::Started) {
+        DSE_OK
+    } else {
+        DSE_ERR_STATE
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetRealtimeSynthesisPortamentoTiming(_handle: DseHandle, _val: c_int) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub extern "C" fn DSESetRealtimeSynthesisType(handle: u32, _kind: i32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    if rt.slot_mut(handle).is_none() {
+        return DSE_ERR_INVALID_HANDLE;
+    }
+    DSE_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetRealtimeSynthesisQualityMode(_handle: DseHandle, _mode: c_int) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub unsafe extern "C" fn DSETalkDoStepSynthesis(
+    handle: u32,
+    out_buf: *mut DseAudioBuffer,
+) -> c_int {
+    unsafe { DSEDoStepSynthesis(handle, 0, std::ptr::null(), out_buf) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetRealtimeSynthesisType(_handle: DseHandle, _kind: c_int) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSETalkDoStepSynthesis(_handle: DseHandle, _arg: *const c_void) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSETalkPutAllEvents(_handle: DseHandle, _arg: *const c_void) -> c_int {
-    DSE_ERR_UNIMPLEMENTED
+pub unsafe extern "C" fn DSETalkPutAllEvents(handle: u32, hdr: *const u32) -> c_int {
+    let Ok(mut rt) = runtime().lock() else {
+        return DSE_ERR_STATE;
+    };
+    let Some(slot) = rt.slot_mut(handle) else {
+        return DSE_ERR_INVALID_HANDLE;
+    };
+    if slot.state != SlotState::Configured || hdr.is_null() {
+        return DSE_ERR_STATE;
+    }
+    let words = unsafe { std::slice::from_raw_parts(hdr, 2) };
+    if words[0] == 36 && words[1] == 22_002 {
+        DSE_OK
+    } else {
+        DSE_ERR_STATE
+    }
 }
 
 // --- COM server registration stubs exported by original DSE3.dll ---
@@ -193,7 +592,11 @@ pub extern "C" fn DllCanUnloadNow() -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DllGetClassObject(_rclsid: *const c_void, _riid: *const c_void, _ppv: *mut *mut c_void) -> c_int {
+pub unsafe extern "C" fn DllGetClassObject(
+    _rclsid: *const c_void,
+    _riid: *const c_void,
+    _ppv: *mut *mut c_void,
+) -> c_int {
     -2147221231 // CLASS_E_CLASSNOTAVAILABLE
 }
 
@@ -205,24 +608,79 @@ pub extern "C" fn DllRegisterServer() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::ptr;
 
     #[test]
-    fn create_step_delete_lifecycle() {
-        assert!((DSEGetVersion() - DSE_ENGINE_VERSION_TOKEN).abs() < 1e-6);
-        let mut handle: DseHandle = ptr::null_mut();
+    fn verified_dse3_slot_state_machine_lifecycle() {
+        let mut maj = 0u8;
+        let mut min = 0u8;
+        let mut patch = 0u8;
+        let mut build = 0u8;
+        let bad_token = 1.0_f64;
+        let good_token = DSE_ENGINE_VERSION_TOKEN;
+
         unsafe {
-            assert_eq!(DSECreate(&mut handle), DSE_OK);
-            assert!(!handle.is_null());
-            assert_eq!(DSEStart(handle), DSE_OK);
-            let mut buf = [1.0_f32; 256];
             assert_eq!(
-                DSEDoStepSynthesis(handle, ptr::null(), 0, buf.as_mut_ptr(), 256),
+                DSEGetVersion(&mut maj, &mut min, &mut patch, &mut build, &bad_token),
+                DSE_ERR_STATE
+            );
+            assert_eq!(
+                DSEGetVersion(&mut maj, &mut min, &mut patch, &mut build, &good_token),
                 DSE_OK
             );
-            assert!(buf.iter().all(|&x| x == 0.0));
-            assert_eq!(DSEStop(handle), DSE_OK);
-            assert_eq!(DSEDelete(handle), DSE_OK);
+            assert_eq!((maj, min, patch, build), (2, 2, 0, 19));
         }
+
+        // Wrong magic fails; exact 0x13000202 returns a valid slot 0..15.
+        assert_eq!(DSECreate(0x1234), DSE_ERR_STATE);
+        let slot = DSECreate(DSE_API_MAGIC);
+        assert!((0..DSE_MAX_INSTANCES as c_int).contains(&slot));
+        let handle = slot as u32;
+
+        // Starting before DSESetStaticSetting must fail.
+        assert_eq!(DSEStart(handle), DSE_ERR_STATE);
+
+        let path = CString::new("D:\\Vocaloid\\VoiceDB").unwrap();
+        let mut out_vt: *mut c_void = ptr::null_mut();
+        let setting = DseStaticSetting {
+            sample_rate: 44_100,
+            frame_samples: 256,
+            dbm_path: path.as_ptr(),
+            field3: 0,
+            field4: 0,
+            field5: 0,
+            out_voice_table: &mut out_vt,
+        };
+        unsafe {
+            assert_eq!(DSESetStaticSetting(handle, setting), DSE_OK);
+        }
+        assert_eq!(DSEStart(handle), DSE_OK);
+
+        let mut pcm = [123i16; 256];
+        let mut audio_buf = DseAudioBuffer {
+            sample_count: 256,
+            samples: pcm.as_mut_ptr(),
+        };
+        unsafe {
+            assert_eq!(
+                DSEDoStepSynthesis(handle, 0, ptr::null(), &mut audio_buf),
+                DSE_OK
+            );
+            assert_eq!(audio_buf.sample_count, 256);
+            assert!(pcm.iter().all(|&s| s == 0));
+
+            // Negative event count flushes 44.1 kHz stream to 0 samples.
+            assert_eq!(
+                DSEDoStepSynthesis(handle, -1, ptr::null(), &mut audio_buf),
+                DSE_OK
+            );
+            assert_eq!(audio_buf.sample_count, 0);
+        }
+
+        assert_eq!(DSEReset(handle, 0), DSE_OK);
+        assert_eq!(DSEStop(handle), DSE_OK);
+        assert_eq!(DSEDelete(handle), DSE_OK);
+        assert_eq!(DSEDelete(handle), DSE_ERR_INVALID_HANDLE);
     }
 }

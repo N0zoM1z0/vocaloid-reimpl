@@ -1,13 +1,21 @@
 //! Clean-room reader for local VOCALOID3 voicebanks and expression databases.
 //!
-//! Targets `.vvd` metadata, `.ddi` unit index trees, `.ddb` acoustic payloads,
-//! and `expdbdir` expression resources (`.ved`, `expa2.ddi/ddb`, `.aic`).
+//! Targets `.vvd` metadata, `.ddi` unit index trees, and `.ddb` acoustic payloads
+//! (`FRM2` sinusoidal-modeling frames and `SND ` raw PCM segments).
 //!
 //! This crate is strictly read-only and operates only on user-owned local files.
+
+pub mod ddb;
+pub mod ddi;
+pub mod vvd;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use v3_core::V3Error;
+
+pub use ddb::{DdbChunk, DdbReader, SmsFrame, SndChunk};
+pub use ddi::{DdiChunk, DdiFile, DdiStats, PhonemeGroup, PhoneticDictionary, UnitPartMeta};
+pub use vvd::VvdMetadata;
 
 /// Discovered voicebank file bundle on disk (typically under a CompID directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +29,7 @@ pub struct VoiceBankBundle {
     pub ddb_bytes: u64,
 }
 
-/// First 16-byte header fingerprint for rapid format verification during Phase 2 RE.
+/// First N-byte header fingerprint for rapid format diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMagic {
     pub bytes: Vec<u8>,
@@ -30,9 +38,11 @@ pub struct FileMagic {
 
 impl FileMagic {
     pub fn read_prefix(path: impl AsRef<Path>, max_len: usize) -> Result<Self, V3Error> {
-        let data = fs::read(path)?;
-        let slice = &data[..data.len().min(max_len)];
-        let ascii_preview = slice
+        let mut file = fs::File::open(path)?;
+        let mut buf = vec![0u8; max_len];
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        buf.truncate(n);
+        let ascii_preview = buf
             .iter()
             .map(|&b| {
                 if (0x20..=0x7e).contains(&b) {
@@ -43,7 +53,7 @@ impl FileMagic {
             })
             .collect();
         Ok(Self {
-            bytes: slice.to_vec(),
+            bytes: buf,
             ascii_preview,
         })
     }

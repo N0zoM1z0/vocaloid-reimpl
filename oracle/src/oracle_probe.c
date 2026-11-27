@@ -65,10 +65,10 @@ static int append_nrpn_14(DseMidiPacket *buf, int n, uint8_t msb, uint8_t lsb, u
     return n;
 }
 
-static int build_note_nrpn(DseMidiPacket *buf, uint8_t midi_note, uint8_t vel, uint16_t dur_ms,
-                           const char *phonemes) {
+static int build_note_nrpn(DseMidiPacket *buf, uint16_t delay_ms, uint8_t midi_note, uint8_t vel,
+                           uint16_t dur_ms, const char *phonemes) {
     int n = 0;
-    n = append_nrpn_14(buf, n, 0x50, 0x01, 0);
+    n = append_nrpn_14(buf, n, 0x50, 0x01, delay_ms);
     n = append_nrpn_7(buf, n, 0x50, 0x02, midi_note);
     n = append_nrpn_7(buf, n, 0x50, 0x03, vel);
     n = append_nrpn_14(buf, n, 0x50, 0x04, dur_ms);
@@ -203,11 +203,11 @@ static int test_dse_abi(const wchar_t *dll_path, const char *voice_path,
     for (int hop = 0; hop < total_hops; ++hop) {
         int n_pkts = 0;
         if (hop == 8) {
-            n_pkts = build_note_nrpn(pkts, 64, 90, 420, "k a");
+            n_pkts = build_note_nrpn(pkts, 0, 64, 90, 420, "k a");
         } else if (hop == 82) {
-            n_pkts = build_note_nrpn(pkts, 67, 92, 420, "s a");
+            n_pkts = build_note_nrpn(pkts, 0, 67, 92, 420, "s a");
         } else if (hop == 156) {
-            n_pkts = build_note_nrpn(pkts, 69, 96, 480, "4 a");
+            n_pkts = build_note_nrpn(pkts, 0, 69, 96, 480, "4 a");
         }
         DseAudioBuffer abuf = { 256, all_pcm + hop * 256 };
         step_rc = step((uint32_t)slot, n_pkts, n_pkts > 0 ? pkts : NULL, &abuf);
@@ -235,12 +235,175 @@ static int test_dse_abi(const wchar_t *dll_path, const char *voice_path,
     return (rc == 0 && step_rc == 0 && peak > 1000 && rst_rc == 0 && stp_rc == 0 && del_rc == 0) ? 0 : 1;
 }
 
+typedef void (__attribute__((thiscall)) *RtSynthCtorFn)(void *);
+typedef void (__attribute__((thiscall)) *RtSynthDtorFn)(void *);
+typedef int (__attribute__((thiscall)) *RtSynthOpenFn)(void *, const wchar_t *, double);
+typedef int (__attribute__((thiscall)) *RtSynthCloseFn)(void *);
+typedef int (__attribute__((thiscall)) *RtSynthSetDbmFn)(void *, const char *, const char *);
+typedef void (__attribute__((thiscall)) *MidiBufCtorFn)(void *);
+typedef void (__attribute__((thiscall)) *MidiBufDtorFn)(void *);
+typedef int (__attribute__((thiscall)) *MidiBufCreateFn)(void *, int, uint32_t, int);
+typedef int (__attribute__((thiscall)) *MidiBufAddEventFn)(void *, uint32_t, uint8_t *, uint32_t, int32_t);
+typedef void (__attribute__((thiscall)) *MidiBufSetEndMsFn)(void *, uint32_t);
+typedef void (__attribute__((thiscall)) *WaveFileCtorFn)(void *, uint32_t);
+typedef void (__attribute__((thiscall)) *WaveFileDtorFn)(void *);
+typedef uint32_t (__attribute__((thiscall)) *WaveFileGetTotalFn)(void *);
+typedef int (__attribute__((thiscall)) *WaveFileSeekFn)(void *, int32_t, int);
+typedef uint32_t (__attribute__((thiscall)) *WaveFileGetDataFn)(void *, uint8_t *, uint32_t);
+typedef void (__attribute__((thiscall)) *WaveFileFlushFn)(void *);
+typedef int (__attribute__((thiscall)) *WaveFileReadSampleFn)(void *, uint32_t *, uint32_t *);
+typedef int (__attribute__((thiscall)) *RtSynthDoSynthFn)(void *, void *, void *, uint32_t, uint32_t,
+                                                          uint8_t, const char *, uint8_t, float, float);
+
+static void push_note_to_midibuf(MidiBufAddEventFn mb_add, void *mbuf, uint32_t time_ms,
+                                 uint16_t delay_ms, uint8_t midi_note, uint8_t vel, uint16_t dur_ms,
+                                 const char *phonemes) {
+    DseMidiPacket pkts[128];
+    int n_pkts = build_note_nrpn(pkts, delay_ms, midi_note, vel, dur_ms, phonemes);
+    uint8_t raw_midi[384];
+    for (int i = 0; i < n_pkts; ++i) {
+        raw_midi[i * 3 + 0] = pkts[i].status;
+        raw_midi[i * 3 + 1] = pkts[i].data1;
+        raw_midi[i * 3 + 2] = pkts[i].data2;
+    }
+    mb_add(mbuf, time_ms, raw_midi, (uint32_t)(n_pkts * 3), 0);
+}
+
+static int test_dscl_with_dropin_dse(const wchar_t *runtime_dir, const wchar_t *dse_dll_path,
+                                     const char *voice_dir, const wchar_t *out_wav_path) {
+    SetDllDirectoryW(runtime_dir);
+    wchar_t dscl_path[MAX_PATH];
+    _snwprintf(dscl_path, MAX_PATH, L"%ls\\DSCL3.dll", runtime_dir);
+
+    HMODULE dscl = LoadLibraryW(dscl_path);
+    if (!dscl) {
+        fprintf(stderr, "[FAIL] LoadLibraryW(%ls) failed: win32=%lu\n",
+                dscl_path, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    RtSynthCtorFn ctor = (RtSynthCtorFn)(uintptr_t)GetProcAddress(dscl, "??0CRtSynthesis@@QAE@XZ");
+    RtSynthDtorFn dtor = (RtSynthDtorFn)(uintptr_t)GetProcAddress(dscl, "??1CRtSynthesis@@UAE@XZ");
+    RtSynthOpenFn open_syn = (RtSynthOpenFn)(uintptr_t)GetProcAddress(dscl, "?OpenSynthesizer@CRtSynthesis@@QAEHPB_WN@Z");
+    RtSynthCloseFn close_syn = (RtSynthCloseFn)(uintptr_t)GetProcAddress(dscl, "?CloseSynthesizer@CRtSynthesis@@QAEHXZ");
+    RtSynthSetDbmFn set_dbm = (RtSynthSetDbmFn)(uintptr_t)GetProcAddress(dscl, "?SetDBMPath@CRtSynthesis@@QAEHPBD0@Z");
+    MidiBufCtorFn mb_ctor = (MidiBufCtorFn)(uintptr_t)GetProcAddress(dscl, "??0CDaisyMidiBuffer@@QAE@XZ");
+    MidiBufDtorFn mb_dtor = (MidiBufDtorFn)(uintptr_t)GetProcAddress(dscl, "??1CDaisyMidiBuffer@@UAE@XZ");
+    MidiBufCreateFn mb_create = (MidiBufCreateFn)(uintptr_t)GetProcAddress(dscl, "?Create@CDaisyMidiBuffer@@QAEHHKH@Z");
+    MidiBufAddEventFn mb_add = (MidiBufAddEventFn)(uintptr_t)GetProcAddress(dscl, "?AddEvent@CDaisyMidiBuffer@@IAEHKPAEKJ@Z");
+    MidiBufSetEndMsFn mb_set_end = (MidiBufSetEndMsFn)(uintptr_t)GetProcAddress(dscl, "?SetMPEndTimePosition@CDaisyMidiBuffer@@QAEXK@Z");
+    WaveFileCtorFn wf_ctor = (WaveFileCtorFn)(uintptr_t)GetProcAddress(dscl, "??0CWaveFile@@QAE@K@Z");
+    WaveFileDtorFn wf_dtor = (WaveFileDtorFn)(uintptr_t)GetProcAddress(dscl, "??1CWaveFile@@UAE@XZ");
+    WaveFileGetTotalFn wf_total = (WaveFileGetTotalFn)(uintptr_t)GetProcAddress(dscl, "?GetTotalSamples@CWaveFile@@QAEKXZ");
+    WaveFileSeekFn wf_seek = (WaveFileSeekFn)(uintptr_t)GetProcAddress(dscl, "?SeekSample@CWaveFile@@QAEHJH@Z");
+    WaveFileReadSampleFn wf_read = (WaveFileReadSampleFn)(uintptr_t)GetProcAddress(dscl, "?ReadSample@CWaveFile@@QAEHAAK0@Z");
+    RtSynthDoSynthFn do_synth = (RtSynthDoSynthFn)(uintptr_t)GetProcAddress(dscl, "?DoSynthesis@CRtSynthesis@@QAEHPAVCDaisyMidiBuffer@@PAVCWaveFile@@KK_NPBD2MM@Z");
+
+    if (!ctor || !dtor || !open_syn || !close_syn || !set_dbm) {
+        fprintf(stderr, "[FAIL] Missing core CRtSynthesis exports in DSCL3.dll\n");
+        FreeLibrary(dscl);
+        return 1;
+    }
+
+    void *rts = calloc(1, 8192);
+    ctor(rts);
+    printf("[DSCL] CRtSynthesis constructed OK\n");
+
+    int open_ok = open_syn(rts, dse_dll_path, 20008017.0);
+    printf("[DSCL] OpenSynthesizer(%ls, 20008017.0) -> %d\n", dse_dll_path, open_ok);
+    if (!open_ok) {
+        dtor(rts);
+        free(rts);
+        FreeLibrary(dscl);
+        return 1;
+    }
+
+    const char *vdir = voice_dir ? voice_dir : "D:\\Vocaloid\\VoiceDB";
+    int dbm_rc = set_dbm(rts, "SOFTWARE\\VCLDASGN3\\%s", vdir);
+    printf("[DSCL] SetDBMPath(%s) -> %d\n", vdir, dbm_rc);
+
+    int synth_ok = 0;
+    int32_t peak = 0;
+    if (mb_ctor && mb_dtor && mb_create && mb_add && mb_set_end && wf_ctor && wf_dtor && do_synth) {
+        void *mbuf = calloc(1, 1024);
+        void *wfile = calloc(1, 4096);
+        mb_ctor(mbuf);
+        wf_ctor(wfile, 262144);
+        if (mb_create(mbuf, 1, 50, 0)) {
+            /* Push 3 real singing notes with VOCALOID3 NRPN presend delays (50, 520, 990 ms)! */
+            push_note_to_midibuf(mb_add, mbuf, 50, 50, 64, 92, 420, "k a");
+            push_note_to_midibuf(mb_add, mbuf, 50, 520, 67, 94, 420, "s a");
+            push_note_to_midibuf(mb_add, mbuf, 50, 990, 69, 96, 460, "4 a");
+            uint8_t end_cc[3] = { 0xB0, 0x7B, 0x00 };
+            mb_add(mbuf, 1600, end_cc, 3, 0);
+            mb_set_end(mbuf, 1600);
+            /* CDaisyMidiBuffer::GetEndTimePosition() reads *((uint32_t*)mbuf + 15). */
+            ((uint32_t *)mbuf)[15] = 1600;
+            printf("[DSCL] Calling DoSynthesis...\n");
+            fflush(stdout);
+            synth_ok = do_synth(rts, mbuf, wfile, 44100, 1600, 0, NULL, 0, 0.0f, 0.0f);
+            printf("[DSCL] CRtSynthesis::DoSynthesis(44100 Hz, 1600 ms) -> %d\n", synth_ok);
+            fflush(stdout);
+            if (synth_ok && wf_total && wf_seek && wf_read) {
+                uint32_t total = wf_total(wfile);
+                printf("[DSCL] CWaveFile GetTotalSamples() = %u\n", total);
+                fflush(stdout);
+                if (total > 0 && total < 2000000) {
+                    int16_t *pcm = (int16_t *)calloc(total, sizeof(int16_t));
+                    wf_seek(wfile, 0, 0);
+                    uint32_t got = 0;
+                    for (uint32_t i = 0; i < total; ++i) {
+                        uint32_t sl = 0, sr_s = 0;
+                        if (!wf_read(wfile, &sl, &sr_s)) break;
+                        int16_t s = (int16_t)(sl & 0xFFFF);
+                        pcm[i] = s;
+                        int32_t v = s < 0 ? -s : s;
+                        if (v > peak) peak = v;
+                        ++got;
+                    }
+                    printf("[DSCL] CWaveFile total=%u read=%u peak=%d\n", total, got, peak);
+                    fflush(stdout);
+                    if (out_wav_path && got > 0) {
+                        int wrc = write_mono_wav16(out_wav_path, pcm, got, 44100);
+                        printf("[DSCL] Wrote WAV -> %ls (rc=%d)\n", out_wav_path, wrc);
+                    }
+                    free(pcm);
+                }
+            }
+        }
+        wf_dtor(wfile);
+        mb_dtor(mbuf);
+        free(wfile);
+        free(mbuf);
+    }
+
+    int close_rc = close_syn(rts);
+    printf("[DSCL] CloseSynthesizer() -> %d\n", close_rc);
+    dtor(rts);
+    free(rts);
+    FreeLibrary(dscl);
+    return (open_ok && dbm_rc == 0 && synth_ok && peak > 500) ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  oracle_probe.exe <Vocaloid3FE-dir>\n  oracle_probe.exe --test-dse <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n");
+        fprintf(stderr, "Usage:\n  oracle_probe.exe <Vocaloid3FE-dir>\n  oracle_probe.exe --test-dse <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n  oracle_probe.exe --test-dscl <Vocaloid3FE-dir> <path-to-DSE3.dll> [voicebank-dir] [out.wav]\n");
         return 2;
+    }
+
+    if (argc >= 4 && wcscmp(argv[1], L"--test-dscl") == 0) {
+        char voice_mb[MAX_PATH];
+        const char *voice_ptr = NULL;
+        if (argc >= 5) {
+            WideCharToMultiByte(CP_ACP, 0, argv[4], -1, voice_mb, MAX_PATH, NULL, NULL);
+            voice_ptr = voice_mb;
+        }
+        const wchar_t *out_wav = (argc >= 6) ? argv[5] : NULL;
+        int res = test_dscl_with_dropin_dse(argv[2], argv[3], voice_ptr, out_wav);
+        fflush(stdout);
+        return res;
     }
 
     if (argc >= 3 && wcscmp(argv[1], L"--test-dse") == 0) {

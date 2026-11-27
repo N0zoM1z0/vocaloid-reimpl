@@ -14,7 +14,7 @@ use crate::sms::{
     ping_pong_frame, unit_voiced_energy,
 };
 use crate::voice::{LoadedUnit, VoiceBank};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use v3_core::{ControlKind, DEFAULT_SAMPLE_RATE, DSE_FRAME_SAMPLES, NoteStyle};
@@ -55,6 +55,9 @@ struct QueuedNote {
 pub struct StreamingSmsEngine {
     sample_rate: u32,
     voice: Option<VoiceBank>,
+    voice_search_roots: Vec<PathBuf>,
+    comp_id_routes: HashMap<(u8, u8), String>,
+    active_comp_id: Option<String>,
     decoder: DaisyNrpnDecoder,
     frame_idx: usize,
     note_queue: VecDeque<QueuedNote>,
@@ -92,6 +95,9 @@ impl StreamingSmsEngine {
         Self {
             sample_rate: sample_rate.max(8_000),
             voice: None,
+            voice_search_roots: Vec::new(),
+            comp_id_routes: HashMap::new(),
+            active_comp_id: None,
             decoder: DaisyNrpnDecoder::new(),
             frame_idx: 0,
             note_queue: VecDeque::new(),
@@ -133,15 +139,51 @@ impl StreamingSmsEngine {
         self.voice = Some(voice);
     }
 
+    /// Register a `(bank_select, program_change) -> CompID` route from `DSESetVVoiceTable`.
+    pub fn register_comp_id_route(&mut self, bs: u8, pc: u8, comp_id: String) {
+        self.comp_id_routes.insert((bs, pc), comp_id);
+    }
+
+    /// Add a root directory to search for CompID voicebanks (e.g. `D:\Vocaloid\VoiceDB`).
+    pub fn add_voice_search_root(&mut self, root: PathBuf) {
+        if !self.voice_search_roots.contains(&root) {
+            self.voice_search_roots.push(root);
+        }
+    }
+
+    /// Try to load a specific voicebank CompID directory under registered search roots.
+    pub fn try_load_voice_by_comp_id(&mut self, comp_id: &str) -> bool {
+        if self.active_comp_id.as_deref() == Some(comp_id) && self.voice.is_some() {
+            return true;
+        }
+        let roots = self.voice_search_roots.clone();
+        for root in &roots {
+            if let Some(dir) = find_voicebank_dir_by_comp_id(root, comp_id, 4)
+                && let Ok(vb) = VoiceBank::open_dir(&dir)
+            {
+                self.voice = Some(vb);
+                self.active_comp_id = Some(comp_id.to_string());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Try to load a voicebank from `path` (either a direct CompID directory or a VoiceDB root).
     pub fn try_load_voice_from_path(&mut self, path: &Path) -> bool {
+        self.add_voice_search_root(path.to_path_buf());
+        if let Some(parent) = path.parent() {
+            self.add_voice_search_root(parent.to_path_buf());
+        }
         if let Ok(vb) = VoiceBank::open_dir(path) {
+            self.active_comp_id = vb.metadata.as_ref().map(|m| m.voice_id.clone());
             self.voice = Some(vb);
             return true;
         }
         if let Some(found) = find_first_voicebank_dir(path, 3)
             && let Ok(vb) = VoiceBank::open_dir(&found)
         {
+            self.active_comp_id = vb.metadata.as_ref().map(|m| m.voice_id.clone());
             self.voice = Some(vb);
             return true;
         }
@@ -213,7 +255,19 @@ impl StreamingSmsEngine {
             } => {
                 self.ctrl_queue.push((time_ms, kind, value));
             }
-            DaisyEvent::SingerChange { .. } => {}
+            DaisyEvent::SingerChange {
+                bank_select,
+                program_change,
+                ..
+            } => {
+                if let Some(comp_id) = self
+                    .comp_id_routes
+                    .get(&(bank_select, program_change))
+                    .cloned()
+                {
+                    let _ = self.try_load_voice_by_comp_id(&comp_id);
+                }
+            }
         }
     }
 
@@ -535,6 +589,52 @@ impl Default for StreamingSmsEngine {
     fn default() -> Self {
         Self::new(DEFAULT_SAMPLE_RATE)
     }
+}
+
+fn find_voicebank_dir_by_comp_id(root: &Path, comp_id: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !root.is_dir() {
+        return None;
+    }
+    if root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(comp_id))
+        && has_ddi_and_ddb(root)
+    {
+        return Some(root.to_path_buf());
+    }
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        if let Some(found) = find_voicebank_dir_by_comp_id(&sub, comp_id, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn has_ddi_and_ddb(dir: &Path) -> bool {
+    let mut has_ddi = false;
+    let mut has_ddb = false;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("ddi") {
+                    has_ddi = true;
+                } else if ext.eq_ignore_ascii_case("ddb") {
+                    has_ddb = true;
+                }
+            }
+        }
+    }
+    has_ddi && has_ddb
 }
 
 fn find_first_voicebank_dir(root: &Path, depth: usize) -> Option<PathBuf> {

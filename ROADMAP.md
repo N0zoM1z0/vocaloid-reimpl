@@ -45,7 +45,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
   - `.vvd` voicebank metadata header & CompID mapping
   - `.ddi` hierarchical index tree (stationary units, articulation / diphone / triphone transitions, pitch/velocity bins, offsets into `.ddb`)
   - `.ddb` acoustic frame storage (`FRM2` sinusoidal-modeling frames & `SND ` raw PCM)
-  - [ ] `expdbdir/vexp1` (`expa2.ddi`/`ddb`, `.ved`, `.aic`) expression templates
+  - [x] `expdbdir/vexp1` (`vexp1.ved`, `*.aic`) vibrato expression presets (`crates/dbm/src/exp.rs`; binary `expa2.ddi`/`ddb` templates pending)
 - [x] Implement clean-room readers in `v3-dbm` (`vvd`, `ddi`, `ddb`) and add `v3-reimpl inspect-db --tree --unit <phoneme>`.
 
 **Exit Gate:** Dump the full unit tree of a local voicebank (e.g. `IA.ddi`) to JSON and extract/plot the acoustic frames of a single stationary vowel `a` from `IA.ddb`.
@@ -74,14 +74,14 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 - [x] Milestone: **Intelligible singing voice** on vowels, consonants (`k a`, `s a`, `4 a`, `n a`), and full real `.vsqx` songs via `v3-reimpl sing` and `v3-reimpl render-vsqx`.
 
 ### Stage 4B — Concatenation, Consonants & Articulation
-- [x] Implement diphone / articulation unit selection (`ARTp`), consonant pre-onset alignment, velocity-driven time-scaling, `ARTp -> STAp` cross-fading, and inter-unit spectral continuity smoothing (`0.85^n` dB decay).
-- [x] Implement continuous F0 contour tracking (`PIT`/`PBS`, legato portamento, `vibLen`/`vibType`/`vibDep`/`vibRate` vibrato curves).
-- [x] Milestone: **Full Japanese lyrics singing clearly** from any VSQX via `v3-reimpl render-vsqx` (`F0med = 11.5 cents`, `V/UV F1 = 96.5%`, `|Lag| <= 5.8 ms`).
+- [x] Implement diphone / articulation unit selection (`ARTp`), consonant pre-onset alignment, lookahead `V -> C` closing transitions + plosive oral-closure damping, velocity-driven time-scaling, `ARTp -> STAp` cross-fading, and inter-unit spectral continuity smoothing (`0.85^n` dB decay).
+- [x] Implement continuous F0 contour tracking (`PIT`/`PBS`, legato portamento, `vibLen`/`vibType`/`vibDep`/`vibRate` vibrato curves backed by `vexp1` presets).
+- [x] Milestone: **Full Japanese lyrics singing clearly** from any VSQX via `v3-reimpl render-vsqx` (`F0med = 11.5 cents`, `V/UV F1 = 96.8%`, `EnvR = 0.762`, `MCD = 57.87 dB`, `LSD = 13.33 dB`).
 
 ### Stage 4C — Timbre Controls, Expression & Fidelity Convergence
-- [x] Reverse engineer `DSE3.dll` (`sub_10012D90`, `sub_10016930`, `sub_1000FB50`, `sub_1006B7E0`) and implement full `FRM2` EpR (`RESO_1`/`RESO_2`/`ENV_2`) decoding, zero-dependency radix-2 FFT + cepstral minimum-phase reconstruction, 512-pt IFFT COLA, and authentic pitch-free `SND ` stochastic residual extraction (`R = X_src - H_src`).
-- [x] Implement `DYN` (`log10(1 + 9*x)` + vocal-effort spectral tilt), `BRI`, `CLE`, `GEN`, `OPE`, and `BRE` controls, gated by automated 4-track Quantitative Judge benchmarks.
-- [ ] Integrate `expdbdir/vexp1` (`expa2.ddi`/`ddb`, `.ved`, `.aic`) attack/release/vibrato expression templates and pitch-layer EpR morphing (`sub_10061860`) to push `LSD < 11.0 dB` and `EnvR > 0.85`.
+- [x] Reverse engineer `DSE3.dll` (`sub_10012D90`, `sub_10016930`, `sub_1000FB50`, `sub_1006B7E0`) and implement full `FRM2` EpR (`RESO_1`/`RESO_2`/`ENV_2`) decoding, zero-dependency radix-2 FFT + cepstral minimum-phase reconstruction, 512-pt IFFT COLA, dual pitch-layer log-Hz morphing, PCHIP cubic formant envelopes, and authentic pitch-free `SND ` stochastic residual extraction (`R = X_src - H_src`).
+- [x] Implement `DYN` (`log10(1 + 9*x)` + vocal-effort spectral tilt), `BRI`, energy-compensated `CLE`, `GEN`, `OPE`, and `BRE` controls, gated by automated 4-track Quantitative Judge benchmarks (see `docs/dsp-optimizations-and-experiments.md`).
+- [ ] Integrate binary `expa2.ddi`/`ddb` attack/release phrasing curves and `bendDep`/`bendLen`/`POR` pitch gestures to push `LSD < 12.0 dB` and `EnvR > 0.82`.
 
 **Exit Gate:** Full song VSQX renders cleanly from CLI with intelligible, expressive vocals and tracked LSD/SNR metrics against the oracle.
 
@@ -93,7 +93,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 
 - [x] Cross-compile `v3-dse-ffi` to 32-bit Windows `i686-pc-windows-gnu` (`build/dll/DSE3.dll`) via `scripts/build-dse3-dll.sh` with all 27 verified `.def` exports and exact struct layouts.
 - [x] Wire live VOCALOID3 NRPN decoding (`DaisyNrpnDecoder`) and real-time voicebank singing synthesis (`StreamingSmsEngine`) into `v3-dse-ffi` and verify end-to-end audio rendering on Windows host via `oracle_probe.exe --test-dse`.
-- [ ] End-to-end drop-in test of `build/dll/DSE3.dll` directly underneath `DSCL3.dll` / `VOCALOID3.exe` with `DSESetVVoiceTable` CompID routing.
+- [x] End-to-end drop-in test of `build/dll/DSE3.dll` directly underneath real Yamaha `DSCL3.dll` (`CRtSynthesis::OpenSynthesizer -> DoSynthesis -> CWaveFile`) with `DSESetVVoiceTable` CompID routing verified on Windows host (`oracle_probe.exe --test-dscl`).
 - [ ] Expose clean streaming & batch APIs for downstream consumers:
   - Fast CLI (`v3-reimpl render project.vsqx --voice <dir> -o out.wav`)
   - Optional MCP / Node (`napi-rs`) or C-API integration

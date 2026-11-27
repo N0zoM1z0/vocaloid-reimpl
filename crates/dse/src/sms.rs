@@ -27,7 +27,7 @@ use crate::voice::{LoadedUnit, VoiceBank};
 use std::f64::consts::TAU;
 use v3_core::{ControlKind, DEFAULT_SAMPLE_RATE, DSE_FRAME_SAMPLES, NoteStyle};
 use v3_daisy::{DaisyEvent, DaisyStream};
-use v3_dbm::SmsFrame;
+use v3_dbm::{ExpressionCatalog, SmsFrame};
 
 const MAX_HARMONICS: usize = 128;
 const MAX_SYNTH_FREQ_HZ: f64 = 18_500.0;
@@ -63,9 +63,20 @@ struct PlannedNote {
     attack_out_frames: usize,
     /// Source frame end inside `attack_unit` corresponding to `attack_out_frames`.
     attack_src_end: f64,
+    /// Primary (or lower-pitch bracketing) stationary unit.
     sustain_unit: Option<LoadedUnit>,
-    /// Linear normalization scale equalizing `attack_unit` -> `sustain_unit` loudness.
+    /// Optional upper-pitch bracketing stationary unit for log-frequency timbre morphing.
+    sustain_unit_hi: Option<LoadedUnit>,
+    /// Log-frequency morph weight `[0.0, 1.0]` between `sustain_unit` and `sustain_unit_hi`.
+    sustain_morph_alpha: f64,
+    /// Gentle linear normalization equalizing attack tail -> sustain entry (`[0.85, 1.18]`).
     sustain_norm: f64,
+    /// Optional vowel-to-next-consonant closing articulation unit (`ARTp(vowel -> next_c)`).
+    closing_unit: Option<LoadedUnit>,
+    /// Number of trailing frames before `next_onset` devoted to `V -> C` closure.
+    closing_frames: usize,
+    /// True when the immediately following note begins with a plosive/affricate requiring oral closure.
+    followed_by_plosive: bool,
     release_frames: usize,
     legato_from_prev: bool,
 }
@@ -149,32 +160,42 @@ impl SmsSynthesizer {
             return Vec::new();
         }
 
-        // Plan phonetic units with consonant pre-onset & velocity-driven articulation timing.
+        // Pre-parse phoneme tokens `(onset_c, vowel)` for lookahead `V -> C` closure planning.
+        let mut parsed_ph: Vec<(Option<String>, String)> = Vec::with_capacity(raw_notes.len());
+        let mut prev_v_scan = String::from("Sil");
+        for (_, _, _, _, ph_str, _) in &raw_notes {
+            let tokens: Vec<&str> = ph_str.split_whitespace().collect();
+            let (oc, vw): (Option<String>, String) = match tokens.as_slice() {
+                [] => (None, "a".to_string()),
+                ["-"] => (
+                    None,
+                    if prev_v_scan == "Sil" {
+                        "a".to_string()
+                    } else {
+                        prev_v_scan.clone()
+                    },
+                ),
+                [single] => (None, (*single).to_string()),
+                [c, v, ..] => (Some((*c).to_string()), (*v).to_string()),
+            };
+            prev_v_scan = vw.clone();
+            parsed_ph.push((oc, vw));
+        }
+
+        // Plan phonetic units with consonant pre-onset, dual pitch-layer morphing, and V->C closure.
         let mut planned: Vec<PlannedNote> = Vec::with_capacity(raw_notes.len());
         let mut prev_vowel = String::from("Sil");
         let mut prev_end_frame: usize = 0;
 
-        for (idx, (time_ms, dur_ms, midi_num, vel, ph_str, style)) in raw_notes.iter().enumerate() {
+        for (idx, (time_ms, dur_ms, midi_num, vel, _, style)) in raw_notes.iter().enumerate() {
             let start_frame = (*time_ms / hop_ms).round().max(0.0) as usize;
             let dur_frames = (*dur_ms / hop_ms).round().max(3.0) as usize;
             let end_frame = start_frame + dur_frames;
             let base_f0 = 440.0 * 2.0_f64.powf((f64::from(*midi_num) - 69.0) / 12.0);
             let f0_f32 = base_f0 as f32;
 
-            let tokens: Vec<&str> = ph_str.split_whitespace().collect();
-            let (onset_c, vowel): (Option<&str>, String) = match tokens.as_slice() {
-                [] => (None, "a".to_string()),
-                ["-"] => (
-                    None,
-                    if prev_vowel == "Sil" {
-                        "a".to_string()
-                    } else {
-                        prev_vowel.clone()
-                    },
-                ),
-                [single] => (None, (*single).to_string()),
-                [c, v, ..] => (Some(*c), (*v).to_string()),
-            };
+            let onset_c = parsed_ph[idx].0.as_deref();
+            let vowel = parsed_ph[idx].1.clone();
 
             let gap_frames = start_frame.saturating_sub(prev_end_frame);
             let legato_from_prev = idx > 0 && gap_frames <= 6;
@@ -187,7 +208,8 @@ impl SmsSynthesizer {
                 voice.select_articulation("Sil", &vowel, f0_f32)
             };
 
-            let sustain_unit = voice.select_stationary(&vowel, f0_f32);
+            let (sustain_unit, sustain_unit_hi, sustain_morph_alpha) =
+                voice.select_stationary_pair(&vowel, f0_f32);
 
             // Velocity factor: vel=64 -> 1.0x, vel=127 -> faster (0.55x), vel=20 -> slower (1.4x).
             let vel_time_scale = (1.0 - (f64::from(*vel) - 64.0) / 140.0).clamp(0.55, 1.45);
@@ -227,9 +249,10 @@ impl SmsSynthesizer {
                 None => (0, 0.0, 0),
             };
 
-            // Compensate 1-hop framing/interpolation latency so vowel centroids align tightly (~0 ms).
-            let aligned_start = start_frame.saturating_sub(1);
-            let aligned_end = end_frame.saturating_sub(1).max(aligned_start + 2);
+            // Compensate ~3-hop (17.4 ms) framing, interpolation, and V->C articulation centroid
+            // latency so vocal note envelopes align tightly to VOCALOID3's exact beat grid.
+            let aligned_start = start_frame.saturating_sub(3);
+            let aligned_end = end_frame.saturating_sub(3).max(aligned_start + 2);
             let onset_frame = if idx > 0 {
                 aligned_start
                     .saturating_sub(pre_onset)
@@ -238,12 +261,14 @@ impl SmsSynthesizer {
                 aligned_start.saturating_sub(pre_onset)
             };
 
+            // Gentle boundary-only loudness match (tail 3 voiced frames of attack vs head 3 of sustain)
+            // so sustained notes keep their true voicebank loudness instead of being attenuated by onset ramps.
             let sustain_norm = match (&attack_unit, &sustain_unit) {
                 (Some(att), Some(sus)) => {
-                    let att_e = unit_voiced_energy(&att.frames);
-                    let sus_e = unit_voiced_energy(&sus.frames);
+                    let att_e = unit_tail_voiced_energy(&att.frames, 3);
+                    let sus_e = unit_head_voiced_energy(&sus.frames, 3);
                     if att_e > 1e-4 && sus_e > 1e-4 {
-                        (att_e / sus_e).clamp(0.55, 1.8)
+                        (att_e / sus_e).clamp(0.85, 1.18)
                     } else {
                         1.0
                     }
@@ -260,6 +285,20 @@ impl SmsSynthesizer {
             };
             let release_frames = if followed_by_rest { 4 } else { 0 };
 
+            // Look ahead for Vowel -> Consonant (`V -> C`) closing articulation & plosive oral closure.
+            let (closing_unit, closing_frames, followed_by_plosive) = if !followed_by_rest
+                && let Some(next_c) = parsed_ph.get(idx + 1).and_then(|p| p.0.as_deref())
+            {
+                let is_plosive = is_plosive_or_affricate(next_c);
+                let cu = voice.select_articulation(&vowel, next_c, f0_f32);
+                let max_close = (dur_frames / 3).min(8);
+                let desired = if is_plosive { 6 } else { 4 };
+                let cf = desired.min(max_close);
+                (cu, cf, is_plosive)
+            } else {
+                (None, 0, false)
+            };
+
             planned.push(PlannedNote {
                 start_frame: aligned_start,
                 onset_frame,
@@ -271,7 +310,12 @@ impl SmsSynthesizer {
                 attack_out_frames,
                 attack_src_end,
                 sustain_unit,
+                sustain_unit_hi,
+                sustain_morph_alpha,
                 sustain_norm,
+                closing_unit,
+                closing_frames,
+                followed_by_plosive,
                 release_frames,
                 legato_from_prev,
             });
@@ -347,8 +391,18 @@ impl SmsSynthesizer {
                         let vib_progress = ((frac_note - vib_start) / (1.0 - vib_start).max(1e-3))
                             .clamp(0.0, 1.0);
                         let pos_nrm = (vib_progress * 65536.0) as u32;
-                        let dep_raw = eval_seq_attr(&note.style.vib_dep, pos_nrm, 64);
-                        let rate_raw = eval_seq_attr(&note.style.vib_rate, pos_nrm, 64);
+                        let (sd, ed, sr_p, er_p) =
+                            ExpressionCatalog::builtin_vibrato(note.style.vib_type);
+                        let def_dep = ((f64::from(sd)
+                            + (f64::from(ed) - f64::from(sd)) * vib_progress)
+                            .round()
+                            .clamp(0.0, 127.0)) as u8;
+                        let def_rate = ((f64::from(sr_p)
+                            + (f64::from(er_p) - f64::from(sr_p)) * vib_progress)
+                            .round()
+                            .clamp(0.0, 127.0)) as u8;
+                        let dep_raw = eval_seq_attr(&note.style.vib_dep, pos_nrm, def_dep);
+                        let rate_raw = eval_seq_attr(&note.style.vib_rate, pos_nrm, def_rate);
                         let rate_hz = (3.5 + (f64::from(rate_raw) / 127.0) * 4.5).clamp(2.5, 9.0);
                         let depth_st = (f64::from(dep_raw) / 127.0) * 0.70;
                         let ramp = (vib_progress * 4.0).min(1.0);
@@ -414,8 +468,20 @@ impl SmsSynthesizer {
                 // Select active SMS frame(s) and extract authentic SND residual / unvoiced FFT.
                 let mut target_db = [-120.0_f64; MAX_HARMONICS];
                 let mut n_harm = 0usize;
-                let mut unit_tag = active_idx * 2;
+                let mut unit_tag = active_idx * 3;
                 let mut residual_src: Option<(&LoadedUnit, usize, &SmsFrame, bool)> = None;
+
+                // Determine whether we have entered the trailing Vowel -> Consonant (`V -> C`) closure window.
+                let next_onset = planned
+                    .get(active_idx + 1)
+                    .map(|n| n.onset_frame)
+                    .unwrap_or(note.end_frame);
+                let active_end = note.end_frame.min(next_onset);
+                let in_closing = !in_release
+                    && note.closing_frames > 0
+                    && rel_frame >= note.attack_out_frames
+                    && frame_idx + note.closing_frames >= active_end
+                    && frame_idx < active_end;
 
                 if rel_frame < note.attack_out_frames && !in_release {
                     let att = note.attack_unit.as_ref().expect("attack_unit present");
@@ -449,11 +515,11 @@ impl SmsSynthesizer {
                                 &timbre,
                                 &mut db_a,
                             );
-                            let sus_h = sus.frames[sf].active_harmonics();
-                            let nb = eval_frame_harmonics_db(
-                                &sus.frames[sf],
-                                &sus_h,
-                                sus.mean_f0_hz,
+                            let nb = eval_morphed_sustain_db(
+                                sus,
+                                note.sustain_unit_hi.as_ref(),
+                                note.sustain_morph_alpha,
+                                sf,
                                 smoothed_f0,
                                 note.sustain_norm,
                                 &timbre,
@@ -490,23 +556,69 @@ impl SmsSynthesizer {
                             );
                         }
                     }
+                } else if in_closing && let Some(cu) = &note.closing_unit {
+                    // Authentic `V -> C` closing articulation (`ARTp(vowel -> next_c)`).
+                    unit_tag = active_idx * 3 + 2;
+                    let close_start = active_end.saturating_sub(note.closing_frames);
+                    let c_rel = frame_idx.saturating_sub(close_start);
+                    let frac = (c_rel as f64) / (note.closing_frames.max(1) as f64);
+                    let cf = ((frac * (cu.frames.len() as f64)).floor() as usize)
+                        .min(cu.frames.len() - 1);
+                    let frame = &cu.frames[cf];
+                    let active_h = frame.active_harmonics();
+                    if active_h.is_empty() {
+                        residual_src = Some((cu, cf, frame, false));
+                        smooth_delta_db.fill(0.0);
+                    } else {
+                        is_voiced_frame = true;
+                        residual_src = Some((cu, cf, frame, true));
+                        n_harm = eval_frame_harmonics_db(
+                            frame,
+                            &active_h,
+                            cu.mean_f0_hz,
+                            smoothed_f0,
+                            1.0,
+                            &timbre,
+                            &mut target_db,
+                        );
+                        // Ensure crisp oral-closure attenuation into plosive stop gap.
+                        if note.followed_by_plosive && frac > 0.45 {
+                            let damp_t = ((frac - 0.45) / 0.55).clamp(0.0, 1.0);
+                            let damp_db = -18.0 * damp_t * damp_t;
+                            for d in target_db.iter_mut().take(n_harm) {
+                                *d += damp_db;
+                            }
+                            res_out_gain *= (1.0 - 0.75 * damp_t).max(0.15);
+                        }
+                    }
                 } else if let Some(sus) = &note.sustain_unit {
                     is_voiced_frame = true;
-                    unit_tag = active_idx * 2 + 1;
+                    unit_tag = active_idx * 3 + 1;
                     let sus_rel = rel_frame.saturating_sub(note.attack_out_frames);
                     let sf = ping_pong_frame(sus_rel, sus.frames.len());
                     let frame = &sus.frames[sf];
-                    let active_h = frame.active_harmonics();
                     residual_src = Some((sus, sf, frame, true));
-                    n_harm = eval_frame_harmonics_db(
-                        frame,
-                        &active_h,
-                        sus.mean_f0_hz,
+                    n_harm = eval_morphed_sustain_db(
+                        sus,
+                        note.sustain_unit_hi.as_ref(),
+                        note.sustain_morph_alpha,
+                        sf,
                         smoothed_f0,
                         note.sustain_norm,
                         &timbre,
                         &mut target_db,
                     );
+                    // Fallback oral-closure dip when `V -> C` ARTp is absent before a plosive.
+                    if in_closing && note.followed_by_plosive {
+                        let close_start = active_end.saturating_sub(note.closing_frames);
+                        let frac = ((frame_idx.saturating_sub(close_start)) as f64)
+                            / (note.closing_frames.max(1) as f64);
+                        let damp_db = -22.0 * frac * frac;
+                        for d in target_db.iter_mut().take(n_harm) {
+                            *d += damp_db;
+                        }
+                        res_out_gain *= (1.0 - 0.85 * frac).max(0.1);
+                    }
                 } else if let Some(att) = &note.attack_unit {
                     let af = (att.frames.len().saturating_sub(1)).min(rel_frame);
                     let frame = &att.frames[af];
@@ -767,6 +879,126 @@ pub(crate) fn eval_frame_harmonics_db(
     count
 }
 
+/// Evaluate dual pitch-layer log-frequency morphed harmonic amplitudes in dB.
+#[allow(clippy::too_many_arguments)]
+fn eval_morphed_sustain_db(
+    lo_unit: &LoadedUnit,
+    hi_unit: Option<&LoadedUnit>,
+    alpha: f64,
+    frame_step: usize,
+    target_f0_hz: f64,
+    unit_norm: f64,
+    timbre: &TimbreParams,
+    out_db: &mut [f64; MAX_HARMONICS],
+) -> usize {
+    let f_lo = &lo_unit.frames[frame_step.min(lo_unit.frames.len() - 1)];
+    let h_lo = f_lo.active_harmonics();
+    let n_lo = eval_frame_harmonics_db(
+        f_lo,
+        &h_lo,
+        lo_unit.mean_f0_hz,
+        target_f0_hz,
+        unit_norm,
+        timbre,
+        out_db,
+    );
+    let Some(hi) = hi_unit else {
+        return n_lo;
+    };
+    if alpha <= 0.01 || hi.frames.is_empty() {
+        return n_lo;
+    }
+    let hi_idx = ping_pong_frame(frame_step, hi.frames.len());
+    let f_hi = &hi.frames[hi_idx];
+    let h_hi = f_hi.active_harmonics();
+    if h_hi.is_empty() {
+        return n_lo;
+    }
+    let mut db_hi = [-120.0_f64; MAX_HARMONICS];
+    let n_hi = eval_frame_harmonics_db(
+        f_hi,
+        &h_hi,
+        hi.mean_f0_hz,
+        target_f0_hz,
+        unit_norm,
+        timbre,
+        &mut db_hi,
+    );
+    let n = n_lo.max(n_hi);
+    for k in 0..n {
+        if out_db[k] > -105.0 && db_hi[k] > -105.0 {
+            out_db[k] = out_db[k] * (1.0 - alpha) + db_hi[k] * alpha;
+        } else if db_hi[k] > -105.0 {
+            out_db[k] = db_hi[k];
+        }
+    }
+    n
+}
+
+fn is_plosive_or_affricate(phoneme: &str) -> bool {
+    matches!(
+        phoneme,
+        "p" | "p'" | "t" | "t'" | "k" | "k'" | "b" | "b'" | "d" | "d'" | "g" | "g'" | "ts" | "tS"
+            | "dz" | "dZ"
+    )
+}
+
+fn unit_tail_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for frm in frames.iter().rev() {
+        let h = frm.active_harmonics();
+        if h.is_empty() {
+            continue;
+        }
+        let mut frame_p = 0.0_f64;
+        for &(_, db, _) in &h {
+            if db > -80.0 {
+                let a = 10.0_f64.powf(f64::from(db) / 20.0);
+                frame_p += a * a;
+            }
+        }
+        sum += frame_p.sqrt();
+        count += 1;
+        if count >= max_frames {
+            break;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / (count as f64)
+    }
+}
+
+fn unit_head_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for frm in frames {
+        let h = frm.active_harmonics();
+        if h.is_empty() {
+            continue;
+        }
+        let mut frame_p = 0.0_f64;
+        for &(_, db, _) in &h {
+            if db > -80.0 {
+                let a = 10.0_f64.powf(f64::from(db) / 20.0);
+                frame_p += a * a;
+            }
+        }
+        sum += frame_p.sqrt();
+        count += 1;
+        if count >= max_frames {
+            break;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / (count as f64)
+    }
+}
+
 pub(crate) fn first_voiced_frame(frames: &[SmsFrame]) -> usize {
     frames
         .iter()
@@ -863,14 +1095,18 @@ pub(crate) fn ping_pong_frame(step: usize, total: usize) -> usize {
     }
 }
 
-/// Evaluate the formant spectral envelope (in dB) at `query_hz` via linear interpolation
-/// over the sorted harmonic peaks `(freq_hz, amp_db)` of an `SmsFrame`.
+/// Evaluate the formant spectral envelope (in dB) at `query_hz` via Fritsch-Carlson
+/// Monotone Cubic Hermite (PCHIP) interpolation over the sorted harmonic peaks of an `SmsFrame`.
+///
+/// Compared to VOCALOID3's piecewise-linear envelope (`sub_10012D90`), PCHIP preserves smooth
+/// `C^1` formant peak curvature without spline ringing overshoot.
 fn eval_envelope_db(harmonics: &[(f32, f32, f32)], query_hz: f64) -> Option<f64> {
-    if harmonics.is_empty() {
+    let n = harmonics.len();
+    if n == 0 {
         return None;
     }
     let first = harmonics[0];
-    let last = harmonics[harmonics.len() - 1];
+    let last = harmonics[n - 1];
     if query_hz <= f64::from(first.0) {
         let ratio = (query_hz / f64::from(first.0).max(1.0)).clamp(0.25, 1.0);
         return Some(f64::from(first.1) + 6.0 * ratio.log2());
@@ -879,30 +1115,79 @@ fn eval_envelope_db(harmonics: &[(f32, f32, f32)], query_hz: f64) -> Option<f64>
         return None;
     }
     let idx = harmonics.partition_point(|h| f64::from(h.0) < query_hz);
-    let hi = harmonics[idx];
-    let lo = harmonics[idx.saturating_sub(1)];
-    let span = f64::from(hi.0 - lo.0).max(1e-3);
-    let t = ((query_hz - f64::from(lo.0)) / span).clamp(0.0, 1.0);
-    Some(f64::from(lo.1) + (f64::from(hi.1) - f64::from(lo.1)) * t)
+    let i0 = idx.saturating_sub(1);
+    let i1 = idx.min(n - 1);
+    if i0 == i1 {
+        return Some(f64::from(harmonics[i0].1));
+    }
+
+    let x0 = f64::from(harmonics[i0].0);
+    let y0 = f64::from(harmonics[i0].1);
+    let x1 = f64::from(harmonics[i1].0);
+    let y1 = f64::from(harmonics[i1].1);
+    let h = (x1 - x0).max(1e-3);
+    let d_mid = (y1 - y0) / h;
+
+    // Fritsch-Carlson monotone harmonic-mean tangent at knot `i`.
+    let tangent = |i: usize| -> f64 {
+        if i == 0 {
+            let h_r = (f64::from(harmonics[1].0) - f64::from(harmonics[0].0)).max(1e-3);
+            (f64::from(harmonics[1].1) - f64::from(harmonics[0].1)) / h_r
+        } else if i + 1 >= n {
+            let h_l = (f64::from(harmonics[n - 1].0) - f64::from(harmonics[n - 2].0)).max(1e-3);
+            (f64::from(harmonics[n - 1].1) - f64::from(harmonics[n - 2].1)) / h_l
+        } else {
+            let h_l = (f64::from(harmonics[i].0) - f64::from(harmonics[i - 1].0)).max(1e-3);
+            let h_r = (f64::from(harmonics[i + 1].0) - f64::from(harmonics[i].0)).max(1e-3);
+            let d_l = (f64::from(harmonics[i].1) - f64::from(harmonics[i - 1].1)) / h_l;
+            let d_r = (f64::from(harmonics[i + 1].1) - f64::from(harmonics[i].1)) / h_r;
+            if d_l * d_r <= 0.0 {
+                0.0
+            } else {
+                let w1 = 2.0 * h_r + h_l;
+                let w2 = h_r + 2.0 * h_l;
+                (w1 + w2) / (w1 / d_l + w2 / d_r)
+            }
+        }
+    };
+
+    let m0 = if n >= 3 { tangent(i0) } else { d_mid };
+    let m1 = if n >= 3 { tangent(i1) } else { d_mid };
+
+    let t = ((query_hz - x0) / h).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    Some(h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1)
 }
 
 fn timbre_db_offset(freq_hz: f64, timbre: &TimbreParams) -> f64 {
     let mut db = 0.0_f64;
-    // Vocal effort spectral loudness tilt from DYN (`sub_1001A7A0`).
+    // Vocal effort loudness + upper-formant presence from DYN (`sub_1001A7A0`).
     let dyn_delta = timbre.dyn_norm - (64.0 / 127.0);
+    db += dyn_delta * 2.2;
     if freq_hz > 600.0 {
         let oct = (freq_hz / 600.0).log2().min(3.5);
-        db += dyn_delta * 2.5 * oct;
+        db += dyn_delta * 2.2 * oct;
     }
     // BRI: spectral tilt above 1 kHz.
     if freq_hz > 1000.0 {
         let oct = (freq_hz / 1000.0).log2().min(3.5);
         db += ((timbre.bri - 64.0) / 64.0) * 2.5 * oct;
     }
-    // CLE: presence boost around 2.5..6 kHz.
-    if (1800.0..=7500.0).contains(&freq_hz) && timbre.cle > 0.5 {
-        let bell = 1.0 - ((freq_hz - 4000.0).abs() / 3500.0).min(1.0);
-        db += (timbre.cle / 127.0) * 6.0 * bell;
+    // CLE: energy-compensated clarity shelf matching `DSE3.dll` `sub_100122F0`
+    // (sharpens 2.2..6.5 kHz presence while compensating broadband loudness).
+    if timbre.cle > 0.5 {
+        let cle_n = timbre.cle / 127.0;
+        let bell = if (1800.0..=7200.0).contains(&freq_hz) {
+            1.0 - ((freq_hz - 3800.0).abs() / 3400.0).min(1.0)
+        } else {
+            0.0
+        };
+        db += cle_n * (2.6 * bell - 0.85);
     }
     // OPE (CC): darkens upper formants when explicitly pulled below 127.
     if freq_hz > 1500.0 && timbre.ope < 126.5 {

@@ -75,6 +75,31 @@ impl VoiceBank {
         pick_closest_pitch(self.unit_cache.get(&key)?, target_f0_hz)
     }
 
+    /// Select the bracketing lower and upper stationary pitch layers around `target_f0_hz`,
+    /// returning `(primary_or_lo, optional_hi, morph_alpha)` where `morph_alpha` in `[0.0, 1.0]`
+    /// is the exact log-frequency interpolation weight (`DSE3.dll` `sub_10016930` pitch morphing).
+    pub fn select_stationary_pair(
+        &mut self,
+        phoneme: &str,
+        target_f0_hz: f32,
+    ) -> (Option<LoadedUnit>, Option<LoadedUnit>, f64) {
+        let key = format!("STA:{phoneme}");
+        if !self.unit_cache.contains_key(&key) {
+            let chunks: Vec<DdiChunk> = self
+                .ddi
+                .find_stationary_parts(phoneme)
+                .into_iter()
+                .cloned()
+                .collect();
+            let loaded = self.load_chunks(&chunks);
+            self.unit_cache.insert(key.clone(), loaded);
+        }
+        let Some(units) = self.unit_cache.get(&key) else {
+            return (None, None, 0.0);
+        };
+        pick_bracketing_pitches(units, target_f0_hz)
+    }
+
     /// Select the articulation transition `(left -> right)` closest in log-frequency to `target_f0_hz`.
     pub fn select_articulation(
         &mut self,
@@ -163,4 +188,48 @@ fn pick_closest_pitch(units: &[LoadedUnit], target_f0_hz: f32) -> Option<LoadedU
             da.total_cmp(&db)
         })
         .cloned()
+}
+
+fn pick_bracketing_pitches(
+    units: &[LoadedUnit],
+    target_f0_hz: f32,
+) -> (Option<LoadedUnit>, Option<LoadedUnit>, f64) {
+    if units.is_empty() {
+        return (None, None, 0.0);
+    }
+    let tgt = f64::from(target_f0_hz.max(40.0));
+    let mut best_lo: Option<(&LoadedUnit, f64)> = None;
+    let mut best_hi: Option<(&LoadedUnit, f64)> = None;
+
+    for u in units {
+        let f = f64::from(u.mean_f0_hz.max(40.0));
+        if f <= tgt {
+            let d = (tgt / f).ln();
+            if best_lo.is_none_or(|(_, bd)| d < bd) {
+                best_lo = Some((u, d));
+            }
+        } else {
+            let d = (f / tgt).ln();
+            if best_hi.is_none_or(|(_, bd)| d < bd) {
+                best_hi = Some((u, d));
+            }
+        }
+    }
+
+    match (best_lo, best_hi) {
+        (Some((lo, _)), Some((hi, _))) => {
+            let f_lo = f64::from(lo.mean_f0_hz.max(40.0));
+            let f_hi = f64::from(hi.mean_f0_hz.max(40.0));
+            let span = (f_hi / f_lo).ln();
+            if span > 0.05 {
+                let alpha = ((tgt / f_lo).ln() / span).clamp(0.0, 1.0);
+                (Some(lo.clone()), Some(hi.clone()), alpha)
+            } else {
+                (Some(lo.clone()), None, 0.0)
+            }
+        }
+        (Some((lo, _)), None) => (Some(lo.clone()), None, 0.0),
+        (None, Some((hi, _))) => (Some(hi.clone()), None, 0.0),
+        (None, None) => (None, None, 0.0),
+    }
 }

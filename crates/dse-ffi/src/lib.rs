@@ -55,12 +55,35 @@ pub struct DseAudioBuffer {
     pub samples: *mut i16,
 }
 
+/// Output voice-table descriptor written to `*setting.out_voice_table` in `DSESetStaticSetting`.
+///
+/// Verified via `DSCL3.dll` `CRtSynthesis::OpenSynthesizer` (`0x1002f220`): caller immediately
+/// dereferences `count = *(i32*)table` and copies `count * 146` bytes from `entries`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DseOutVoiceTable {
+    pub count: i32,
+    pub entries: usize,
+}
+
+/// Input virtual-voice table passed to `DSESetVVoiceTable(magic, table_ptr)`.
+///
+/// Verified via `DSCL3.dll` `CRtSynthesis::SendVVoiceTableToDse` (`0x1002e410`) and
+/// `DSE3.dll` `sub_100795B0`: `entries` holds `count` tightly packed 64-byte records.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DseVVoiceTableInput {
+    pub count: i32,
+    pub entries: *const u8,
+}
+
 struct InstanceSlot {
     state: SlotState,
     engine: Option<Box<StreamingSmsEngine>>,
     sample_rate: u32,
     dbm_path: String,
     scratch_i16: Vec<i16>,
+    out_voice_table: Box<DseOutVoiceTable>,
 }
 
 impl Default for InstanceSlot {
@@ -71,6 +94,10 @@ impl Default for InstanceSlot {
             sample_rate: 44_100,
             dbm_path: String::new(),
             scratch_i16: vec![0i16; DSE_FRAME_SAMPLES],
+            out_voice_table: Box::new(DseOutVoiceTable {
+                count: 0,
+                entries: 0,
+            }),
         }
     }
 }
@@ -78,6 +105,8 @@ impl Default for InstanceSlot {
 struct GlobalRuntime {
     version_init_count: u32,
     last_magic: c_int,
+    compat_dbm_path: String,
+    vvoice_routes: Vec<(u8, u8, String)>,
     slots: [InstanceSlot; DSE_MAX_INSTANCES],
 }
 
@@ -86,6 +115,8 @@ impl GlobalRuntime {
         Self {
             version_init_count: 0,
             last_magic: 0,
+            compat_dbm_path: String::new(),
+            vvoice_routes: Vec::new(),
             slots: std::array::from_fn(|_| InstanceSlot::default()),
         }
     }
@@ -192,12 +223,31 @@ pub unsafe extern "C" fn DSESetDBMPath(
     if reg_key_fmt.is_null() || compat_path.is_null() {
         return DSE_ERR_DBM_PATH;
     }
+    if let Ok(mut rt) = runtime().lock() {
+        rt.compat_dbm_path = unsafe { CStr::from_ptr(compat_path) }
+            .to_string_lossy()
+            .into_owned();
+    }
     DSE_OK
 }
 
-/// Register virtual voice settings table. Requires `magic == 0x13000202`.
+/// Extract a 16-character uppercase alphanumeric CompID (e.g. `BLRGDDR4M3WM2LC6`) from a 64-byte
+/// `tagDSEVVoiceSetting` record, if present.
+fn extract_comp_id_from_vvoice_entry(entry: &[u8; 64]) -> Option<String> {
+    for win in entry.windows(16) {
+        if win.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && win.iter().any(|b| b.is_ascii_uppercase())
+            && win.iter().any(|b| b.is_ascii_digit())
+        {
+            return String::from_utf8(win.to_vec()).ok();
+        }
+    }
+    None
+}
+
+/// Register virtual voice settings table (`count` * 64-byte entries). Requires `magic == 0x13000202`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn DSESetVVoiceTable(magic: c_int, _vvoice_table: *const c_void) -> c_int {
+pub unsafe extern "C" fn DSESetVVoiceTable(magic: c_int, vvoice_table: *const c_void) -> c_int {
     let Ok(mut rt) = runtime().lock() else {
         return DSE_ERR_STATE;
     };
@@ -207,6 +257,30 @@ pub unsafe extern "C" fn DSESetVVoiceTable(magic: c_int, _vvoice_table: *const c
     rt.last_magic = magic;
     if magic != DSE_API_MAGIC {
         return DSE_ERR_STATE;
+    }
+    rt.vvoice_routes.clear();
+    if !vvoice_table.is_null() {
+        let tbl = unsafe { &*vvoice_table.cast::<DseVVoiceTableInput>() };
+        if tbl.count > 0 && !tbl.entries.is_null() {
+            let count = (tbl.count as usize).min(256);
+            let raw = unsafe { std::slice::from_raw_parts(tbl.entries, count * 64) };
+            for i in 0..count {
+                let rec: &[u8; 64] = raw[i * 64..(i + 1) * 64].try_into().expect("64 bytes");
+                let bs = rec[0] & 0x7F;
+                let pc = rec[4] & 0x7F;
+                if let Some(comp_id) = extract_comp_id_from_vvoice_entry(rec) {
+                    rt.vvoice_routes.push((bs, pc, comp_id));
+                }
+            }
+        }
+    }
+    let routes = rt.vvoice_routes.clone();
+    for slot in &mut rt.slots {
+        if let Some(engine) = slot.engine.as_mut() {
+            for (bs, pc, comp_id) in &routes {
+                engine.register_comp_id_route(*bs, *pc, comp_id.clone());
+            }
+        }
     }
     DSE_OK
 }
@@ -220,6 +294,8 @@ pub unsafe extern "C" fn DSESetStaticSetting(handle: u32, setting: DseStaticSett
     if rt.version_init_count == 0 || rt.last_magic != DSE_API_MAGIC {
         return DSE_ERR_STATE;
     }
+    let compat_path = rt.compat_dbm_path.clone();
+    let routes = rt.vvoice_routes.clone();
     let Some(slot) = rt.slot_mut(handle) else {
         return DSE_ERR_INVALID_HANDLE;
     };
@@ -241,13 +317,33 @@ pub unsafe extern "C" fn DSESetStaticSetting(handle: u32, setting: DseStaticSett
     }
     if let Some(engine) = slot.engine.as_mut() {
         engine.set_sample_rate(setting.sample_rate);
+        for (bs, pc, comp_id) in &routes {
+            engine.register_comp_id_route(*bs, *pc, comp_id.clone());
+        }
+        if !compat_path.is_empty() {
+            engine.add_voice_search_root(Path::new(&compat_path).to_path_buf());
+        }
+        let mut loaded = false;
         if !slot.dbm_path.is_empty() {
-            engine.try_load_voice_from_path(Path::new(&slot.dbm_path));
+            loaded = engine.try_load_voice_from_path(Path::new(&slot.dbm_path));
+        }
+        if !loaded && !compat_path.is_empty() {
+            loaded = engine.try_load_voice_from_path(Path::new(&compat_path));
+        }
+        if !loaded
+            && let Some((_, _, first_cid)) = routes.first()
+        {
+            let _ = engine.try_load_voice_by_comp_id(first_cid);
         }
     }
     if !setting.out_voice_table.is_null() {
+        // Must point to a valid `{ count, entries }` header because DSCL3.dll
+        // `CRtSynthesis::OpenSynthesizer` dereferences `*out_voice_table` unconditionally!
+        let tbl_ptr = (&*slot.out_voice_table as *const DseOutVoiceTable)
+            .cast_mut()
+            .cast::<c_void>();
         unsafe {
-            *setting.out_voice_table = std::ptr::null_mut();
+            *setting.out_voice_table = tbl_ptr;
         }
     }
     slot.state = SlotState::Configured;

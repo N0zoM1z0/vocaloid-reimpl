@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 v3-core = { path = "../core" }
+v3-daisy = { path = "../daisy" }
 v3-dse = { path = "../dse" }
 
 [lints]

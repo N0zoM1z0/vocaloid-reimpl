@@ -48,6 +48,7 @@ name = "v3-dse-ffi"
 version = "0.1.0"
 dependencies = [
  "v3-core",
+ "v3-daisy",
  "v3-dse",
 ]
 

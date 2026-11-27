@@ -6,9 +6,11 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use v3_core::DSE_FRAME_SAMPLES;
-use v3_dse::{DSE_ENGINE_VERSION_TOKEN, DseEngine, DseStaticConfig, StepSynthesizer};
+use v3_daisy::DseMidiPacket;
+use v3_dse::{DSE_ENGINE_VERSION_TOKEN, StreamingSmsEngine};
 
 /// Maximum simultaneous engine instances supported by original `DSE3.dll`.
 pub const DSE_MAX_INSTANCES: usize = 16;
@@ -55,10 +57,10 @@ pub struct DseAudioBuffer {
 
 struct InstanceSlot {
     state: SlotState,
-    engine: Option<DseEngine>,
+    engine: Option<Box<StreamingSmsEngine>>,
     sample_rate: u32,
     dbm_path: String,
-    scratch: Vec<f32>,
+    scratch_i16: Vec<i16>,
 }
 
 impl Default for InstanceSlot {
@@ -68,7 +70,7 @@ impl Default for InstanceSlot {
             engine: None,
             sample_rate: 44_100,
             dbm_path: String::new(),
-            scratch: vec![0.0_f32; DSE_FRAME_SAMPLES],
+            scratch_i16: vec![0i16; DSE_FRAME_SAMPLES],
         }
     }
 }
@@ -155,7 +157,7 @@ pub extern "C" fn DSECreate(magic: c_int) -> c_int {
     }
     for (idx, slot) in rt.slots.iter_mut().enumerate() {
         if slot.engine.is_none() {
-            slot.engine = Some(DseEngine::new(DseStaticConfig::default()));
+            slot.engine = Some(Box::new(StreamingSmsEngine::new(44_100)));
             slot.state = SlotState::Created;
             return idx as c_int;
         }
@@ -174,9 +176,6 @@ pub extern "C" fn DSEDelete(handle: u32) -> c_int {
     };
     if slot.state == SlotState::Deleted {
         return DSE_ERR_STATE;
-    }
-    if let Some(engine) = slot.engine.as_mut() {
-        engine.stop();
     }
     slot.engine = None;
     slot.state = SlotState::Deleted;
@@ -241,11 +240,10 @@ pub unsafe extern "C" fn DSESetStaticSetting(handle: u32, setting: DseStaticSett
             .into_owned();
     }
     if let Some(engine) = slot.engine.as_mut() {
-        engine.set_static_config(DseStaticConfig {
-            sample_rate: setting.sample_rate,
-            frame_samples: DSE_FRAME_SAMPLES,
-            channels: 1,
-        });
+        engine.set_sample_rate(setting.sample_rate);
+        if !slot.dbm_path.is_empty() {
+            engine.try_load_voice_from_path(Path::new(&slot.dbm_path));
+        }
     }
     if !setting.out_voice_table.is_null() {
         unsafe {
@@ -286,9 +284,6 @@ pub extern "C" fn DSEStart(handle: u32) -> c_int {
     if slot.state != SlotState::Configured {
         return DSE_ERR_STATE;
     }
-    if let Some(engine) = slot.engine.as_mut() {
-        engine.start();
-    }
     slot.state = SlotState::Started;
     DSE_OK
 }
@@ -305,9 +300,6 @@ pub extern "C" fn DSEStop(handle: u32) -> c_int {
     match slot.state {
         SlotState::Configured => DSE_OK,
         SlotState::Started => {
-            if let Some(engine) = slot.engine.as_mut() {
-                engine.stop();
-            }
             slot.state = SlotState::Configured;
             DSE_OK
         }
@@ -328,9 +320,7 @@ pub extern "C" fn DSEReset(handle: u32, _full_reinit: i8) -> c_int {
         return DSE_ERR_STATE;
     }
     if let Some(engine) = slot.engine.as_mut() {
-        engine.stop();
         engine.reset();
-        engine.start();
     }
     DSE_OK
 }
@@ -340,7 +330,7 @@ pub extern "C" fn DSEReset(handle: u32, _full_reinit: i8) -> c_int {
 pub unsafe extern "C" fn DSEDoStepSynthesis(
     handle: u32,
     event_count: i32,
-    _events: *const c_void,
+    events: *const c_void,
     out_buf: *mut DseAudioBuffer,
 ) -> c_int {
     let Ok(mut rt) = runtime().lock() else {
@@ -386,14 +376,18 @@ pub unsafe extern "C" fn DSEDoStepSynthesis(
         return DSE_ERR_STATE;
     }
 
-    slot.scratch.resize(min_cap, 0.0);
+    slot.scratch_i16.resize(min_cap, 0);
     if let Some(engine) = slot.engine.as_mut() {
-        engine.render_frame(&mut slot.scratch[..min_cap]);
+        if event_count > 0 && !events.is_null() {
+            let pkts = unsafe {
+                std::slice::from_raw_parts(events.cast::<DseMidiPacket>(), event_count as usize)
+            };
+            engine.feed_packets(pkts);
+        }
+        engine.step_frame_i16(&mut slot.scratch_i16[..min_cap]);
     }
     let dst = unsafe { std::slice::from_raw_parts_mut(out.samples, min_cap) };
-    for (d, &s) in dst.iter_mut().zip(slot.scratch.iter()) {
-        *d = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
-    }
+    dst.copy_from_slice(&slot.scratch_i16[..min_cap]);
     out.sample_count = min_cap as u32;
     DSE_OK
 }
@@ -679,6 +673,36 @@ mod tests {
         }
 
         assert_eq!(DSEReset(handle, 0), DSE_OK);
+
+        // Feed a real VOCALOID3 NRPN note packet and verify DSEDoStepSynthesis outputs audio!
+        let pkts = v3_daisy::encode_event_to_nrpn(
+            &v3_daisy::DaisyEvent::NoteOn {
+                time_ms: 0.0,
+                duration_ms: 200.0,
+                note: v3_core::MidiNote(69),
+                velocity: 100,
+                phonemes: "a".into(),
+                style: v3_core::NoteStyle::default(),
+            },
+            0,
+        );
+        let mut peak = 0u16;
+        for step_idx in 0..8 {
+            audio_buf.sample_count = 256;
+            let (cnt, ptr) = if step_idx == 0 {
+                (pkts.len() as i32, pkts.as_ptr().cast::<c_void>())
+            } else {
+                (0, ptr::null())
+            };
+            unsafe {
+                assert_eq!(DSEDoStepSynthesis(handle, cnt, ptr, &mut audio_buf), DSE_OK);
+            }
+            for &s in &pcm {
+                peak = peak.max(s.unsigned_abs());
+            }
+        }
+        assert!(peak > 500, "expected audible PCM from NRPN note, got peak={peak}");
+
         assert_eq!(DSEStop(handle), DSE_OK);
         assert_eq!(DSEDelete(handle), DSE_OK);
         assert_eq!(DSEDelete(handle), DSE_ERR_INVALID_HANDLE);

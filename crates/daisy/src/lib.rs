@@ -3,9 +3,15 @@
 //! Mirrors the compilation responsibilities of `DSCL3.dll`
 //! (`CxDaisyMidiFile::EncodeMusicalPart` -> `CDaisyMidiBuffer` + `tagSequenceTimeMap`).
 
+pub mod nrpn;
+
 use v3_core::{ControlKind, MidiNote, NoteStyle, TempoEvent, Tick};
 use v3_g2p::{JapanesePhonemizer, Phonemizer};
 use v3_vsqx::{MusicalPart, VsqxProject};
+
+pub use nrpn::{
+    DaisyNrpnDecoder, DseMidiPacket, encode_event_to_nrpn, encode_stream_to_hop_packets,
+};
 
 /// Timestamped synthesis event consumed by the DSE engine.
 #[derive(Debug, Clone, PartialEq)]

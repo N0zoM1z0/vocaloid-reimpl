@@ -6,7 +6,9 @@
 //! - drop-in 32-bit Windows `DSE3.dll` compatibility (`v3-dse-ffi`), and
 //! - future real-time GUI editors, DAW plugins, or MCP backends.
 
+pub mod fft;
 pub mod sms;
+pub mod streaming;
 pub mod voice;
 
 use std::f64::consts::TAU;
@@ -14,6 +16,7 @@ use v3_core::{DEFAULT_SAMPLE_RATE, DSE_FRAME_SAMPLES, MidiNote};
 use v3_daisy::{DaisyEvent, DaisyStream};
 
 pub use sms::SmsSynthesizer;
+pub use streaming::StreamingSmsEngine;
 pub use voice::{LoadedUnit, VoiceBank};
 
 /// Engine version token expected by `DSCL3.dll` (`CRtSynthesis::CreateDSE`).

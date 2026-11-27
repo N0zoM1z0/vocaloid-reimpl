@@ -1,0 +1,12 @@
+[package]
+name = "v3-g2p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room grapheme-to-phoneme conversion for VOCALOID3 phonetic alphabets (replaces g2pa3_*.dll)"
+
+[dependencies]
+v3-core = { path = "../core" }
+
+[lints]
+workspace = true

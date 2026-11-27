@@ -1,0 +1,13 @@
+[package]
+name = "v3-daisy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room musical part to Daisy MIDI event stream compiler (replaces DSCL3.dll)"
+
+[dependencies]
+v3-core = { path = "../core" }
+v3-vsqx = { path = "../vsqx" }
+
+[lints]
+workspace = true

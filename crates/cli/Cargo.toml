@@ -1,0 +1,21 @@
+[package]
+name = "v3-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI front-end for vocaloid-reimpl (inspect, compile, render, diff)"
+
+[[bin]]
+name = "v3-reimpl"
+path = "src/main.rs"
+
+[dependencies]
+v3-core = { path = "../core" }
+v3-daisy = { path = "../daisy" }
+v3-dbm = { path = "../dbm" }
+v3-dse = { path = "../dse" }
+v3-g2p = { path = "../g2p" }
+v3-vsqx = { path = "../vsqx" }
+
+[lints]
+workspace = true

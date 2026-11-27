@@ -1,0 +1,9 @@
+[package]
+name = "v3-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared domain model, timing types, and PCM WAV utilities for vocaloid-reimpl"
+
+[lints]
+workspace = true

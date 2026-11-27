@@ -1,0 +1,12 @@
+[package]
+name = "v3-vsqx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room VSQ3/VSQ4 project model, XML parser, and serializer (replaces Vsq3.dll)"
+
+[dependencies]
+v3-core = { path = "../core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "v3-dse-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Drop-in 32-bit Windows DSE3.dll C-ABI compatibility wrapper backed by v3-dse"
+
+[lib]
+name = "dse3"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+v3-core = { path = "../core" }
+v3-dse = { path = "../dse" }
+
+[lints]
+workspace = true

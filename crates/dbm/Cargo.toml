@@ -1,0 +1,12 @@
+[package]
+name = "v3-dbm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room voicebank and expression database reader for .vvd/.ddi/.ddb/.ved/.aic files (replaces dbm3.dll)"
+
+[dependencies]
+v3-core = { path = "../core" }
+
+[lints]
+workspace = true

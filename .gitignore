@@ -1,0 +1,40 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Build outputs & oracle artifacts
+/build/
+/artifacts/local/
+*.exe
+*.dll
+*.o
+*.a
+*.def.bak
+
+# Reverse-engineering local caches / vendor dumps (never commit proprietary data)
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.ddb
+*.ddi
+*.vvd
+*.ved
+*.aic
+*.wav
+*.vsqx
+/re-cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use v3_core::{
     DEFAULT_SAMPLE_RATE, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, TempoEvent, write_mono_wav_i16,
 };
-use v3_daisy::compile_musical_part;
+use v3_daisy::{compile_musical_part, compile_project_track};
 use v3_dbm::{DdbChunk, DdbReader, DdiChunk, DdiFile, VvdMetadata, discover_voicebank_bundle};
-use v3_dse::{DseEngine, DseStaticConfig};
+use v3_dse::{DseEngine, DseStaticConfig, SmsSynthesizer, VoiceBank};
 use v3_g2p::{JapanesePhonemizer, Phonemizer};
-use v3_vsqx::{MusicalPart, inspect_vsqx_file};
+use v3_vsqx::{MusicalPart, VsqxProject};
 
 fn print_usage() {
     eprintln!(
@@ -20,7 +20,9 @@ fn print_usage() {
          USAGE:\n\
            v3-reimpl info\n\
            v3-reimpl inspect-vsqx <project.vsqx>\n\
-           v3-reimpl inspect-db <voicebank-compid-dir> [--tree] [--unit <phoneme>]\n\
+           v3-reimpl inspect-db <voicebank-compid-dir> [--tree] [--unit <query>]\n\
+           v3-reimpl sing --voice <dir> --phonemes \"a,i,M,e,o\" --notes \"60,62,64,65,67\" [--bpm 120] -o <out.wav>\n\
+           v3-reimpl render-vsqx <project.vsqx> --voice <dir> [--track 0] [--keep-lead-in] -o <out.wav>\n\
            v3-reimpl render-smoke <output.wav>"
     );
 }
@@ -37,14 +39,46 @@ fn cmd_info() {
 }
 
 fn cmd_inspect_vsqx(path: &str) -> Result<(), String> {
-    let summary = inspect_vsqx_file(path).map_err(|e| e.to_string())?;
-    println!("path          : {path}");
-    println!("version       : {:?}", summary.version);
-    println!("size          : {} bytes", summary.byte_len);
-    println!("masterTrack   : {}", summary.has_master_track);
-    println!("vsTrack tags  : {}", summary.vs_track_tags);
-    println!("part tags     : {}", summary.musical_part_tags);
-    println!("note tags     : {}", summary.note_tags);
+    let proj = VsqxProject::from_file(path).map_err(|e| e.to_string())?;
+    println!("path        : {path}");
+    println!("version     : {:?}", proj.version);
+    println!("seq name    : {}", proj.seq_name);
+    println!(
+        "timing      : resolution={} preMeasure={} tempos={} timeSigs={}",
+        proj.resolution,
+        proj.pre_measure,
+        proj.tempos.len(),
+        proj.time_signatures.len()
+    );
+    if let Some(t0) = proj.tempos.first() {
+        println!("initial bpm : {:.2}", t0.bpm);
+    }
+    println!(
+        "voices      : {:?}",
+        proj.voices
+            .iter()
+            .map(|v| format!("{} ({})", v.name, v.comp_id))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "summary     : tracks={}, parts={}, notes={}, controls={}",
+        proj.tracks.len(),
+        proj.total_parts(),
+        proj.total_notes(),
+        proj.total_controls()
+    );
+    for tr in &proj.tracks {
+        let tr_notes: usize = tr.parts.iter().map(|p| p.notes.len()).sum();
+        let tr_ctrls: usize = tr.parts.iter().map(|p| p.controls.len()).sum();
+        println!(
+            "  track {:2}  : {:?} (parts={}, notes={}, controls={})",
+            tr.track_no,
+            tr.name,
+            tr.parts.len(),
+            tr_notes,
+            tr_ctrls
+        );
+    }
     Ok(())
 }
 
@@ -145,7 +179,11 @@ fn cmd_inspect_db(args: &[String]) -> Result<(), String> {
 
     if let Some(query) = unit_query {
         let matches = ddi.find_parts_matching(query);
-        println!("\n--- Units matching {:?} (total={}) ---", query, matches.len());
+        println!(
+            "\n--- Units matching {:?} (total={}) ---",
+            query,
+            matches.len()
+        );
         let mut ddb = match &bundle.ddb_path {
             Some(p) => Some(DdbReader::open(p).map_err(|e| e.to_string())?),
             None => None,
@@ -153,10 +191,11 @@ fn cmd_inspect_db(args: &[String]) -> Result<(), String> {
         for (path_str, part) in matches.iter().take(5) {
             let meta = part.part_meta.as_ref().expect("part_meta present");
             println!(
-                "  {} [{}] frames={} first_off=0x{:x}",
+                "  {} [{}] frames={} snd_samples={} first_off=0x{:x}",
                 path_str,
                 part.tag_str(),
                 meta.frame_offsets.len(),
+                meta.snd_sample_count,
                 meta.frame_offsets[0]
             );
             if let Some(reader) = ddb.as_mut() {
@@ -196,11 +235,178 @@ fn cmd_inspect_db(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_sing(args: &[String]) -> Result<(), String> {
+    let mut voice_dir: Option<&str> = None;
+    let mut phonemes_arg: Option<&str> = None;
+    let mut notes_arg: Option<&str> = None;
+    let mut out_wav: Option<&str> = None;
+    let mut bpm = 120.0_f64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                i += 1;
+                voice_dir = args.get(i).map(String::as_str);
+            }
+            "--phonemes" => {
+                i += 1;
+                phonemes_arg = args.get(i).map(String::as_str);
+            }
+            "--notes" => {
+                i += 1;
+                notes_arg = args.get(i).map(String::as_str);
+            }
+            "--bpm" => {
+                i += 1;
+                bpm = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --bpm".to_string())?
+                    .parse::<f64>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "-o" | "--out" => {
+                i += 1;
+                out_wav = args.get(i).map(String::as_str);
+            }
+            other => return Err(format!("unknown sing option: {other}")),
+        }
+        i += 1;
+    }
+
+    let voice_dir = voice_dir.ok_or("missing --voice <dir>")?;
+    let out_wav = out_wav.ok_or("missing -o <out.wav>")?;
+    let ph_list: Vec<&str> = phonemes_arg
+        .unwrap_or("a,i,M,e,o")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let midi_list: Vec<u8> = notes_arg
+        .unwrap_or("60,62,64,65,67")
+        .split(',')
+        .map(|s| s.trim().parse::<u8>().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut notes = Vec::with_capacity(ph_list.len());
+    for (idx, ph) in ph_list.iter().enumerate() {
+        let midi = midi_list.get(idx).copied().unwrap_or(*midi_list.last().unwrap_or(&60));
+        notes.push(NoteEvent {
+            tick: (idx as i64) * 480,
+            duration: 460,
+            note: MidiNote(midi),
+            velocity: 72,
+            lyric: (*ph).to_string(),
+            phonemes: (*ph).to_string(),
+            phoneme_locked: true,
+        });
+    }
+
+    let part = MusicalPart {
+        pos_tick: 0,
+        play_time: (ph_list.len() as i64) * 480,
+        name: "cli-sing".into(),
+        singers: vec![],
+        notes,
+        controls: vec![],
+    };
+
+    let stream = compile_musical_part(
+        &part,
+        &[TempoEvent { tick: 0, bpm }],
+        DEFAULT_TICKS_PER_BEAT,
+    );
+
+    let mut voice = VoiceBank::open_dir(voice_dir).map_err(|e| e.to_string())?;
+    let synth = SmsSynthesizer::new(DEFAULT_SAMPLE_RATE);
+    let pcm = synth.render_stream_i16(&stream, &mut voice, 250.0);
+    write_mono_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &pcm).map_err(|e| e.to_string())?;
+    report_audio_stats(voice.voice_name(), &pcm, out_wav);
+    Ok(())
+}
+
+fn cmd_render_vsqx(args: &[String]) -> Result<(), String> {
+    let vsqx_path = args.first().ok_or("missing <project.vsqx>")?;
+    let mut voice_dir: Option<&str> = None;
+    let mut out_wav: Option<&str> = None;
+    let mut track_idx: usize = 0;
+    let mut keep_lead_in = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                i += 1;
+                voice_dir = args.get(i).map(String::as_str);
+            }
+            "--track" => {
+                i += 1;
+                track_idx = args
+                    .get(i)
+                    .ok_or("missing value after --track")?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--keep-lead-in" => keep_lead_in = true,
+            "-o" | "--out" => {
+                i += 1;
+                out_wav = args.get(i).map(String::as_str);
+            }
+            other => return Err(format!("unknown render-vsqx option: {other}")),
+        }
+        i += 1;
+    }
+
+    let voice_dir = voice_dir.ok_or("missing --voice <dir>")?;
+    let out_wav = out_wav.ok_or("missing -o <out.wav>")?;
+
+    let proj = VsqxProject::from_file(vsqx_path).map_err(|e| e.to_string())?;
+    let stream = compile_project_track(&proj, track_idx, !keep_lead_in)
+        .ok_or_else(|| format!("track {track_idx} not found in {vsqx_path}"))?;
+
+    let mut voice = VoiceBank::open_dir(voice_dir).map_err(|e| e.to_string())?;
+    let synth = SmsSynthesizer::new(DEFAULT_SAMPLE_RATE);
+    let pcm = synth.render_stream_i16(&stream, &mut voice, 350.0);
+    write_mono_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &pcm).map_err(|e| e.to_string())?;
+    println!(
+        "project    : {:?} (track {}, {} events)",
+        proj.seq_name,
+        track_idx,
+        stream.events.len()
+    );
+    report_audio_stats(voice.voice_name(), &pcm, out_wav);
+    Ok(())
+}
+
+fn report_audio_stats(voice_name: &str, pcm: &[i16], out_wav: &str) {
+    let peak = pcm.iter().map(|s| f64::from(s.unsigned_abs()) / 32768.0).fold(0.0_f64, f64::max);
+    let rms = if pcm.is_empty() {
+        0.0
+    } else {
+        let sum_sq: f64 = pcm
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s) / 32768.0;
+                v * v
+            })
+            .sum();
+        (sum_sq / (pcm.len() as f64)).sqrt()
+    };
+    let peak_db = 20.0 * peak.max(1e-12).log10();
+    let rms_db = 20.0 * rms.max(1e-12).log10();
+    println!(
+        "rendered   : voice={voice_name}, {} samples ({:.2}s), peak={peak_db:.2} dBFS, rms={rms_db:.2} dBFS -> {out_wav}",
+        pcm.len(),
+        (pcm.len() as f64) / f64::from(DEFAULT_SAMPLE_RATE)
+    );
+}
+
 fn cmd_render_smoke(out_wav: &str) -> Result<(), String> {
     let part = MusicalPart {
         pos_tick: 0,
         play_time: 1920,
         name: "smoke".into(),
+        singers: vec![],
         notes: vec![
             NoteEvent {
                 tick: 0,
@@ -246,11 +452,7 @@ fn cmd_render_smoke(out_wav: &str) -> Result<(), String> {
     engine.load_stream(stream);
     let pcm = engine.render_stream_i16(2200.0);
     write_mono_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &pcm).map_err(|e| e.to_string())?;
-    println!(
-        "rendered {} samples ({:.2}s) -> {out_wav}",
-        pcm.len(),
-        (pcm.len() as f64) / f64::from(DEFAULT_SAMPLE_RATE)
-    );
+    report_audio_stats("smoke-osc", &pcm, out_wav);
     Ok(())
 }
 
@@ -266,6 +468,8 @@ fn main() -> ExitCode {
             None => Err("missing <project.vsqx>".into()),
         },
         Some("inspect-db") => cmd_inspect_db(&args[2..]),
+        Some("sing") => cmd_sing(&args[2..]),
+        Some("render-vsqx") => cmd_render_vsqx(&args[2..]),
         Some("render-smoke") => match args.get(2) {
             Some(out) => cmd_render_smoke(out),
             None => Err("missing <output.wav>".into()),

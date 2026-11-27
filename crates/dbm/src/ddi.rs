@@ -30,6 +30,15 @@ pub struct UnitPartMeta {
     pub base_f32: f32,
     pub extra_f32: [f32; 4],
     pub frame_offsets: Vec<u64>,
+    pub snd_sample_rate: u32,
+    pub snd_channels: u16,
+    pub snd_sample_count: u32,
+    /// Start offset of raw 16-bit residual/unvoiced PCM samples in `.ddb`.
+    pub snd_pcm_offset: u64,
+    /// Frame-0 aligned offset of residual PCM in `.ddb` (typically `snd_pcm_offset + 2048` for ARTp).
+    pub snd_aligned_offset: u64,
+    /// Boundary frame segments `(start_frame, end_frame, aux_start, aux_end)` for `ARTp`/`ARTx`.
+    pub segments: Vec<[u32; 4]>,
 }
 
 /// A single node in the hierarchical `.ddi` chunk tree.
@@ -107,12 +116,67 @@ impl DdiFile {
         st
     }
 
-    /// Find all unit parts (`ARTp`, `ARTx`, `STAp`, etc.) whose ancestor or own name matches `query`.
+    /// Find all unit parts (`ARTp`, `ARTx`, `STAp`, etc.) whose full path matches `query`.
     pub fn find_parts_matching(&self, query: &str) -> Vec<(String, &DdiChunk)> {
         let mut out = Vec::new();
         let mut path = Vec::new();
         find_parts_rec(&self.root, query, &mut path, &mut out);
         out
+    }
+
+    /// Return all `STAp` pitch-layer chunks for a stationary phoneme (e.g. `"a"`, `"i"`, `"M"`, `"e"`, `"o"`, `"N\\"`).
+    pub fn find_stationary_parts(&self, phoneme: &str) -> Vec<&DdiChunk> {
+        let Some(dbv) = self.root.children.iter().find(|c| &c.tag == b"DBV ") else {
+            return Vec::new();
+        };
+        let Some(sta_arr) = dbv.children.iter().find(|c| c.name == "stationary") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for grp in &sta_arr.children {
+            for ph in &grp.children {
+                if ph.name == phoneme {
+                    for part in &ph.children {
+                        if &part.tag == b"STAp"
+                            && part
+                                .part_meta
+                                .as_ref()
+                                .is_some_and(|m| !m.frame_offsets.is_empty())
+                        {
+                            out.push(part);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Return all `ARTp`/`ARTx` pitch-layer chunks for a diphone transition `(left -> right)`.
+    pub fn find_articulation_parts(&self, left: &str, right: &str) -> Vec<&DdiChunk> {
+        let Some(dbv) = self.root.children.iter().find(|c| &c.tag == b"DBV ") else {
+            return Vec::new();
+        };
+        let Some(art_arr) = dbv.children.iter().find(|c| c.name == "articulation") else {
+            return Vec::new();
+        };
+        let Some(left_node) = art_arr.children.iter().find(|c| c.name == left) else {
+            return Vec::new();
+        };
+        let Some(right_node) = left_node.children.iter().find(|c| c.name == right) else {
+            return Vec::new();
+        };
+        right_node
+            .children
+            .iter()
+            .filter(|part| {
+                (&part.tag == b"ARTp" || &part.tag == b"ARTx")
+                    && part
+                        .part_meta
+                        .as_ref()
+                        .is_some_and(|m| !m.frame_offsets.is_empty())
+            })
+            .collect()
     }
 }
 
@@ -149,9 +213,11 @@ fn find_parts_rec<'a>(
 
     if let Some(meta) = &node.part_meta
         && !meta.frame_offsets.is_empty()
-        && path.iter().any(|p| p == query || p.contains(query))
     {
-        out.push((path.join("/"), node));
+        let joined = path.join("/");
+        if joined.contains(query) {
+            out.push((joined, node));
+        }
     }
 
     for child in &node.children {
@@ -468,6 +534,12 @@ fn read_chunk(
                 base_f32,
                 extra_f32,
                 frame_offsets: Vec::new(),
+                snd_sample_rate: 0,
+                snd_channels: 0,
+                snd_sample_count: 0,
+                snd_pcm_offset: 0,
+                snd_aligned_offset: 0,
+                segments: Vec::new(),
             });
         }
         b"TMM " => {
@@ -511,7 +583,7 @@ fn read_chunk(
         }
     }
 
-    // Post-children metadata (vfunc4) carrying `.ddb` frame offsets!
+    // Post-children metadata (vfunc4) carrying `.ddb` frame & residual PCM offsets!
     match &tag {
         b"ARTp" | b"ARTx" => {
             if cur.db_version > 2 {
@@ -520,11 +592,24 @@ fn read_chunk(
                 for _ in 0..n_frames {
                     frame_offsets.push(cur.u64()?);
                 }
-                cur.skip(4 + 2 + 4 + 8 + 8)?;
+                let snd_sr = cur.u32()?;
+                let snd_ch = cur.u16()?;
+                let snd_samples = cur.u32()?;
+                let snd_pcm_off = cur.u64()?;
+                let snd_aligned_off = cur.u64()?;
                 let n_segs = cur.u32()? as usize;
-                cur.skip(n_segs * 16)?;
+                let mut segments = Vec::with_capacity(n_segs);
+                for _ in 0..n_segs {
+                    segments.push([cur.u32()?, cur.u32()?, cur.u32()?, cur.u32()?]);
+                }
                 if let Some(meta) = part_meta.as_mut() {
                     meta.frame_offsets = frame_offsets;
+                    meta.snd_sample_rate = snd_sr;
+                    meta.snd_channels = snd_ch;
+                    meta.snd_sample_count = snd_samples;
+                    meta.snd_pcm_offset = snd_pcm_off;
+                    meta.snd_aligned_offset = snd_aligned_off;
+                    meta.segments = segments;
                 }
             } else {
                 let _ = cur.u32()?;
@@ -533,12 +618,21 @@ fn read_chunk(
                 for _ in 0..n_frames {
                     frame_offsets.push(cur.u64()?);
                 }
-                cur.skip(4 + 2 + 4 + 8 + 16)?;
+                let snd_sr = cur.u32()?;
+                let snd_ch = cur.u16()?;
+                let snd_samples = cur.u32()?;
+                let snd_aligned_off = cur.u64()?;
+                cur.skip(16)?;
                 if &tag == b"ARTx" {
                     cur.skip(8)?;
                 }
                 if let Some(meta) = part_meta.as_mut() {
                     meta.frame_offsets = frame_offsets;
+                    meta.snd_sample_rate = snd_sr;
+                    meta.snd_channels = snd_ch;
+                    meta.snd_sample_count = snd_samples;
+                    meta.snd_pcm_offset = snd_aligned_off;
+                    meta.snd_aligned_offset = snd_aligned_off;
                 }
             }
         }
@@ -549,9 +643,18 @@ fn read_chunk(
             for _ in 0..n_frames {
                 frame_offsets.push(cur.u64()?);
             }
-            cur.skip(4 + 2 + 4 + 8 + 16)?;
+            let snd_sr = cur.u32()?;
+            let snd_ch = cur.u16()?;
+            let snd_samples = cur.u32()?;
+            let snd_pcm_off = cur.u64()?;
+            cur.skip(16)?;
             if let Some(meta) = part_meta.as_mut() {
                 meta.frame_offsets = frame_offsets;
+                meta.snd_sample_rate = snd_sr;
+                meta.snd_channels = snd_ch;
+                meta.snd_sample_count = snd_samples;
+                meta.snd_pcm_offset = snd_pcm_off;
+                meta.snd_aligned_offset = snd_pcm_off;
             }
         }
         _ => {}

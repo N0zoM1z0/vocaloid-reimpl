@@ -305,6 +305,32 @@ impl DdbReader {
             _ => Ok(DdbChunk::Unknown { tag, size }),
         }
     }
+
+    /// Read `sample_count` raw little-endian signed 16-bit PCM samples starting at `offset`.
+    pub fn read_pcm_i16_at(
+        &mut self,
+        offset: u64,
+        sample_count: usize,
+    ) -> Result<Vec<i16>, V3Error> {
+        if sample_count == 0 || offset == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = (sample_count as u64).saturating_mul(2);
+        let available = self.file_len.saturating_sub(offset);
+        let actual_bytes = byte_len.min(available) as usize;
+        let actual_samples = actual_bytes / 2;
+        if actual_samples == 0 {
+            return Ok(Vec::new());
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut raw = vec![0u8; actual_samples * 2];
+        self.file.read_exact(&mut raw)?;
+        let mut out = Vec::with_capacity(actual_samples);
+        for pair in raw.chunks_exact(2) {
+            out.push(i16::from_le_bytes([pair[0], pair[1]]));
+        }
+        Ok(out)
+    }
 }
 
 fn slice(data: &[u8], off: usize, len: usize) -> Result<&[u8], V3Error> {

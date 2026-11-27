@@ -28,11 +28,12 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 
 **Goal:** Losslessly parse real VSQ3/VSQ4 projects and map Japanese lyrics to VOCALOID3 phonemes without `Vsq3.dll` or `g2pa3_JPN.dll`.
 
-- [ ] Replace `v3-vsqx` smoke inspector with a full XML parser/writer (`quick-xml`) covering:
+- [x] Replace `v3-vsqx` smoke inspector with a full XML parser covering:
   - Master track: `preMeasure`, piecewise tempo map (`tempo`), meter map (`timeSig`)
-  - Voice table (`vVoiceTable`): `vBS`, `vPC`, `compID`, `vVoiceName`, `vVoiceParam`
-  - Tracks & parts (`vsTrack`, `musicalPart`/`vsPart`): notes, locked phonemes, note styles (`accent`, `bendDep`, `bendLen`, `decay`, `fallPort`, `opening`, `risePort`, `vibLen`, `vibType`), vibrato depth/rate sequences, and all controller curves (`DYN`, `BRE`, `BRI`, `CLE`, `OPE`, `GEN`, `POR`, `PBS`, `PIT`)
+  - Voice table (`vVoiceTable`): `vBS`, `vPC`, `compID`, `vVoiceName`
+  - Tracks & parts (`vsTrack`, `musicalPart`/`vsPart`): notes, locked phonemes, singers, and all controller curves (`DYN`, `BRE`, `BRI`, `CLE`, `OPE`, `GEN`, `POR`, `PBS`, `PIT` / VSQ4 short codes)
   - Mixer units (`v3` pan `0..127` with `64 = center`)
+  - [ ] Note styles (`accent`, `bendDep`, `bendLen`, `decay`, `fallPort`, `opening`, `risePort`, `vibLen`, `vibType`) & vibrato depth/rate sequences + XML writer
 - [ ] Reverse engineer `g2pa3_JPN.dll` (10 C exports, 124 KB) and implement full Japanese kana/romaji G2P rules in `v3-g2p`, verified against oracle calls to `g2paPut`/`g2paGet`.
 
 **Exit Gate:** Parse real multi-track VSQ3/VSQ4 projects cleanly and match `g2pa3_JPN.dll` outputs on 100% of Japanese kana test vectors.
@@ -72,9 +73,9 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 **Goal:** Replace `DSE3.dll` + `DSE3_DFT.dll` (Intel MKL DFTI → `rustfft`/`realfft`) with a fast, modular Rust DSP pipeline.
 
 ### Stage 4A — First Audible Voice ("Run End-to-End First")
-- [ ] Implement minimal unit lookup for stationary vowels (`a`, `i`, `M`, `e`, `o`) from `.ddi`/`.ddb`.
-- [ ] Implement pitch shifting (F0 resampling / harmonic phase progression) + overlap-add (OLA) / IFFT synthesis using `realfft`.
-- [ ] Milestone: **Intelligible singing voice** on single vowels and basic vowel sequences (`a -> i -> M -> e -> o`).
+- [x] Implement unit lookup and pitch-layer selection for stationary (`STAp`) and articulation (`ARTp`) units from `.ddi`/`.ddb`.
+- [x] Implement formant-preserving SMS sinusoidal synthesis (spectral-envelope dB interpolation + continuous harmonic phases across 256-sample hops) + aligned residual PCM (`SND `) mixing.
+- [x] Milestone: **Intelligible singing voice** on vowels, consonants (`k a`, `s a`, `4 a`, `n a`), and full real `.vsqx` songs via `v3-reimpl sing` and `v3-reimpl render-vsqx`.
 
 ### Stage 4B — Concatenation, Consonants & Articulation
 - [ ] Implement diphone / articulation unit selection and boundary cross-fading/time-scaling between consonants and vowels (`k a`, `4 a`, `s a`, `N\`).

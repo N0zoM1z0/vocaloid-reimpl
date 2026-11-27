@@ -224,6 +224,228 @@ impl VsqxProject {
             .map(|p| p.controls.len())
             .sum()
     }
+
+    /// Serialize this project as a clean, VOCALOID3 Editor-compatible VSQ3 XML document (`<vsq3>`).
+    pub fn to_vsq3_xml(&self) -> String {
+        use std::fmt::Write;
+
+        let mut out = String::with_capacity(4096);
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n");
+        out.push_str(
+            "<vsq3 xmlns=\"http://www.yamaha.co.jp/vocaloid/schema/vsq3/\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+             xsi:schemaLocation=\"http://www.yamaha.co.jp/vocaloid/schema/vsq3/ vsq3.xsd\">\n",
+        );
+        out.push_str("  <vender><![CDATA[Yamaha corporation]]></vender>\n");
+        out.push_str("  <version><![CDATA[3.0.0.11]]></version>\n");
+
+        // <vVoiceTable>
+        out.push_str("  <vVoiceTable>\n");
+        if self.voices.is_empty() {
+            out.push_str("    <vVoice>\n");
+            out.push_str("      <vBS>0</vBS>\n");
+            out.push_str("      <vPC>0</vPC>\n");
+            out.push_str("      <compID><![CDATA[BDREB7P2KTWKYDC5]]></compID>\n");
+            out.push_str("      <vVoiceName><![CDATA[IA_ROCKS]]></vVoiceName>\n");
+            out.push_str("      <vVoiceParam><bre>0</bre><bri>0</bri><cle>0</cle><gen>0</gen><ope>0</ope></vVoiceParam>\n");
+            out.push_str("    </vVoice>\n");
+        } else {
+            for v in &self.voices {
+                out.push_str("    <vVoice>\n");
+                let _ = writeln!(out, "      <vBS>{}</vBS>", v.bank_select);
+                let _ = writeln!(out, "      <vPC>{}</vPC>", v.program_change);
+                let _ = writeln!(out, "      <compID>{}</compID>", wrap_cdata(&v.comp_id));
+                let _ = writeln!(out, "      <vVoiceName>{}</vVoiceName>", wrap_cdata(&v.name));
+                out.push_str("      <vVoiceParam><bre>0</bre><bri>0</bri><cle>0</cle><gen>0</gen><ope>0</ope></vVoiceParam>\n");
+                out.push_str("    </vVoice>\n");
+            }
+        }
+        out.push_str("  </vVoiceTable>\n");
+
+        // <mixer>
+        out.push_str("  <mixer>\n");
+        out.push_str("    <masterUnit><outDev>0</outDev><retLevel>0</retLevel><vol>0</vol></masterUnit>\n");
+        if self.mixer_units.is_empty() {
+            for tr in &self.tracks {
+                let _ = writeln!(
+                    out,
+                    "    <vsUnit><vsTrackNo>{}</vsTrackNo><inGain>0</inGain><sendLevel>-898</sendLevel><sendEnable>0</sendEnable><mute>0</mute><solo>0</solo><pan>64</pan><vol>0</vol></vsUnit>",
+                    tr.track_no
+                );
+            }
+        } else {
+            for u in &self.mixer_units {
+                let _ = writeln!(
+                    out,
+                    "    <vsUnit><vsTrackNo>{}</vsTrackNo><inGain>{}</inGain><sendLevel>-898</sendLevel><sendEnable>0</sendEnable><mute>{}</mute><solo>{}</solo><pan>{}</pan><vol>{}</vol></vsUnit>",
+                    u.track_no,
+                    u.in_gain,
+                    i32::from(u.mute),
+                    i32::from(u.solo),
+                    u.pan,
+                    u.vol
+                );
+            }
+        }
+        out.push_str("    <seUnit><inGain>0</inGain><sendLevel>-898</sendLevel><sendEnable>0</sendEnable><mute>0</mute><solo>0</solo><pan>64</pan><vol>0</vol></seUnit>\n");
+        out.push_str("    <karaokeUnit><inGain>0</inGain><mute>0</mute><solo>0</solo><vol>-129</vol></karaokeUnit>\n");
+        out.push_str("  </mixer>\n");
+
+        // <masterTrack>
+        out.push_str("  <masterTrack>\n");
+        let _ = writeln!(out, "    <seqName>{}</seqName>", wrap_cdata(&self.seq_name));
+        out.push_str("    <comment><![CDATA[Exported by vocaloid-reimpl]]></comment>\n");
+        let _ = writeln!(out, "    <resolution>{}</resolution>", self.resolution);
+        let _ = writeln!(out, "    <preMeasure>{}</preMeasure>", self.pre_measure);
+        if self.time_signatures.is_empty() {
+            out.push_str("    <timeSig><posMes>0</posMes><nume>4</nume><denomi>4</denomi></timeSig>\n");
+        } else {
+            for ts in &self.time_signatures {
+                let _ = writeln!(
+                    out,
+                    "    <timeSig><posMes>{}</posMes><nume>{}</nume><denomi>{}</denomi></timeSig>",
+                    ts.bar, ts.numerator, ts.denominator
+                );
+            }
+        }
+        if self.tempos.is_empty() {
+            out.push_str("    <tempo><posTick>0</posTick><bpm>12000</bpm></tempo>\n");
+        } else {
+            for tp in &self.tempos {
+                let _ = writeln!(
+                    out,
+                    "    <tempo><posTick>{}</posTick><bpm>{}</bpm></tempo>",
+                    tp.tick,
+                    (tp.bpm * 100.0).round() as i64
+                );
+            }
+        }
+        out.push_str("  </masterTrack>\n");
+
+        // <vsTrack>
+        for tr in &self.tracks {
+            out.push_str("  <vsTrack>\n");
+            let _ = writeln!(out, "    <vsTrackNo>{}</vsTrackNo>", tr.track_no);
+            let _ = writeln!(out, "    <trackName>{}</trackName>", wrap_cdata(&tr.name));
+            out.push_str("    <comment><![CDATA[]]></comment>\n");
+            for part in &tr.parts {
+                out.push_str("    <musicalPart>\n");
+                let _ = writeln!(out, "      <posTick>{}</posTick>", part.pos_tick);
+                let _ = writeln!(out, "      <playTime>{}</playTime>", part.play_time);
+                let _ = writeln!(out, "      <partName>{}</partName>", wrap_cdata(&part.name));
+                out.push_str("      <comment><![CDATA[]]></comment>\n");
+                out.push_str("      <stylePlugin><stylePluginID><![CDATA[ACA9C502-A04B-42b5-B2EB-5CEA36D16FCE]]></stylePluginID><stylePluginName><![CDATA[VOCALOID2 Compatible Style]]></stylePluginName><version><![CDATA[3.0.0.1]]></version></stylePlugin>\n");
+                out.push_str("      <partStyle><attr id=\"accent\">50</attr><attr id=\"bendDep\">8</attr><attr id=\"bendLen\">0</attr><attr id=\"decay\">50</attr><attr id=\"fallPort\">0</attr><attr id=\"opening\">127</attr><attr id=\"risePort\">0</attr></partStyle>\n");
+                if part.singers.is_empty() {
+                    out.push_str("      <singer><posTick>0</posTick><vBS>0</vBS><vPC>0</vPC></singer>\n");
+                } else {
+                    for s in &part.singers {
+                        let _ = writeln!(
+                            out,
+                            "      <singer><posTick>{}</posTick><vBS>{}</vBS><vPC>{}</vPC></singer>",
+                            s.tick, s.bank_select, s.program_change
+                        );
+                    }
+                }
+                for c in &part.controls {
+                    let _ = writeln!(
+                        out,
+                        "      <mCtrl><posTick>{}</posTick><attr id=\"{}\">{}</attr></mCtrl>",
+                        c.tick,
+                        control_kind_vsq3_id(c.kind),
+                        c.value
+                    );
+                }
+                for n in &part.notes {
+                    let lock_attr = if n.phoneme_locked { " lock=\"1\"" } else { "" };
+                    out.push_str("      <note>\n");
+                    let _ = writeln!(out, "        <posTick>{}</posTick>", n.tick);
+                    let _ = writeln!(out, "        <durTick>{}</durTick>", n.duration);
+                    let _ = writeln!(out, "        <noteNum>{}</noteNum>", n.note.0);
+                    let _ = writeln!(out, "        <velocity>{}</velocity>", n.velocity);
+                    let _ = writeln!(out, "        <lyric>{}</lyric>", wrap_cdata(&n.lyric));
+                    let _ = writeln!(
+                        out,
+                        "        <phnms{lock_attr}>{}</phnms>",
+                        wrap_cdata(&n.phonemes)
+                    );
+                    out.push_str("        <noteStyle>\n");
+                    let _ = writeln!(out, "          <attr id=\"accent\">{}</attr>", n.style.accent);
+                    let _ = writeln!(out, "          <attr id=\"bendDep\">{}</attr>", n.style.bend_dep);
+                    let _ = writeln!(out, "          <attr id=\"bendLen\">{}</attr>", n.style.bend_len);
+                    let _ = writeln!(out, "          <attr id=\"decay\">{}</attr>", n.style.decay);
+                    let _ = writeln!(
+                        out,
+                        "          <attr id=\"fallPort\">{}</attr>",
+                        u8::from(n.style.fall_port)
+                    );
+                    let _ = writeln!(out, "          <attr id=\"opening\">{}</attr>", n.style.opening);
+                    let _ = writeln!(
+                        out,
+                        "          <attr id=\"risePort\">{}</attr>",
+                        u8::from(n.style.rise_port)
+                    );
+                    let _ = writeln!(out, "          <attr id=\"vibLen\">{}</attr>", n.style.vib_len);
+                    let _ = writeln!(out, "          <attr id=\"vibType\">{}</attr>", n.style.vib_type);
+                    if !n.style.vib_dep.is_empty() {
+                        out.push_str("          <seqAttr id=\"vibDep\">\n");
+                        for &(pos, val) in &n.style.vib_dep {
+                            let _ = writeln!(
+                                out,
+                                "            <elem><posNrm>{pos}</posNrm><elv>{val}</elv></elem>"
+                            );
+                        }
+                        out.push_str("          </seqAttr>\n");
+                    }
+                    if !n.style.vib_rate.is_empty() {
+                        out.push_str("          <seqAttr id=\"vibRate\">\n");
+                        for &(pos, val) in &n.style.vib_rate {
+                            let _ = writeln!(
+                                out,
+                                "            <elem><posNrm>{pos}</posNrm><elv>{val}</elv></elem>"
+                            );
+                        }
+                        out.push_str("          </seqAttr>\n");
+                    }
+                    out.push_str("        </noteStyle>\n");
+                    out.push_str("      </note>\n");
+                }
+                out.push_str("    </musicalPart>\n");
+            }
+            out.push_str("  </vsTrack>\n");
+        }
+
+        out.push_str("  <seTrack/>\n");
+        out.push_str("  <karaokeTrack/>\n");
+        out.push_str("  <aux><auxID><![CDATA[AUX_VST_HOST_CHUNK_INFO]]></auxID><content><![CDATA[VlNDSwAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=]]></content></aux>\n");
+        out.push_str("</vsq3>\n");
+        out
+    }
+
+    /// Write this project as a VSQ3 `.vsqx` file on disk.
+    pub fn write_vsq3_file(&self, path: impl AsRef<Path>) -> Result<(), V3Error> {
+        fs::write(path, self.to_vsq3_xml())?;
+        Ok(())
+    }
+}
+
+fn wrap_cdata(s: &str) -> String {
+    // Split any literal `]]>` safely across adjacent CDATA sections.
+    format!("<![CDATA[{}]]>", s.replace("]]>", "]]]]><![CDATA[>"))
+}
+
+fn control_kind_vsq3_id(kind: ControlKind) -> &'static str {
+    match kind {
+        ControlKind::Dyn => "DYN",
+        ControlKind::Bre => "BRE",
+        ControlKind::Bri => "BRI",
+        ControlKind::Cle => "CLE",
+        ControlKind::Ope => "OPE",
+        ControlKind::Gen => "GEN",
+        ControlKind::Por => "POR",
+        ControlKind::Pbs => "PBS",
+        ControlKind::Pit => "PIT",
+    }
 }
 
 fn parse_musical_part(el: &XmlElement) -> MusicalPart {
@@ -459,5 +681,90 @@ mod tests {
         assert_eq!(part.controls.len(), 2);
         assert_eq!(part.controls[0].kind, ControlKind::Dyn);
         assert_eq!(part.controls[1].kind, ControlKind::Pit);
+    }
+
+    #[test]
+    fn roundtrips_vsq3_xml_losslessly() {
+        let proj = VsqxProject {
+            version: VsqxVersion::Vsq3,
+            seq_name: "Roundtrip Song".into(),
+            resolution: 480,
+            pre_measure: 1,
+            voices: vec![VoiceEntry {
+                bank_select: 0,
+                program_change: 0,
+                comp_id: "BDREB7P2KTWKYDC5".into(),
+                name: "IA_ROCKS".into(),
+            }],
+            mixer_units: vec![VsMixerUnit {
+                track_no: 0,
+                in_gain: 0,
+                pan: 48,
+                vol: -30,
+                mute: false,
+                solo: false,
+            }],
+            tempos: vec![TempoEvent {
+                tick: 0,
+                bpm: 132.0,
+            }],
+            time_signatures: vec![TimeSignature {
+                bar: 0,
+                numerator: 4,
+                denominator: 4,
+            }],
+            tracks: vec![VsTrack {
+                track_no: 0,
+                name: "Lead".into(),
+                parts: vec![MusicalPart {
+                    pos_tick: 1920,
+                    play_time: 1920,
+                    name: "Chorus".into(),
+                    singers: vec![SingerEvent {
+                        tick: 0,
+                        bank_select: 0,
+                        program_change: 0,
+                    }],
+                    notes: vec![NoteEvent {
+                        tick: 0,
+                        duration: 480,
+                        note: MidiNote(67),
+                        velocity: 84,
+                        lyric: "さ".into(),
+                        phonemes: "s a".into(),
+                        phoneme_locked: true,
+                        style: NoteStyle {
+                            accent: 65,
+                            decay: 40,
+                            opening: 110,
+                            bend_dep: 16,
+                            bend_len: 12,
+                            rise_port: true,
+                            fall_port: false,
+                            vib_len: 55,
+                            vib_type: 2,
+                            vib_dep: vec![(0, 40), (32768, 72)],
+                            vib_rate: vec![(0, 50)],
+                        },
+                    }],
+                    controls: vec![
+                        ControlPoint {
+                            tick: 0,
+                            kind: ControlKind::Dyn,
+                            value: 92,
+                        },
+                        ControlPoint {
+                            tick: 240,
+                            kind: ControlKind::Pit,
+                            value: -512,
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let xml = proj.to_vsq3_xml();
+        let parsed = VsqxProject::parse_str(&xml).unwrap();
+        assert_eq!(parsed, proj);
     }
 }

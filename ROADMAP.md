@@ -29,7 +29,7 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
   - Voice table (`vVoiceTable`): `vBS`, `vPC`, `compID`, `vVoiceName`
   - Tracks & parts (`vsTrack`, `musicalPart`/`vsPart`): notes, locked phonemes, singers, and all controller curves (`DYN`, `BRE`, `BRI`, `CLE`, `OPE`, `GEN`, `POR`, `PBS`, `PIT` / VSQ4 short codes)
   - Mixer units (`v3` pan `0..127` with `64 = center`)
-  - [x] Note styles (`accent`, `decay`, `opening`, `bendDep`, `bendLen`, `risePort`, `fallPort`, `vibLen`, `vibType`) & vibrato depth/rate sequences (XML writer pending)
+  - [x] Note styles (`accent`, `decay`, `opening`, `bendDep`, `bendLen`, `risePort`, `fallPort`, `vibLen`, `vibType`) & vibrato depth/rate sequences + lossless VSQ3 XML writer (`VsqxProject::to_vsq3_xml` / `write_vsq3_file`) with roundtrip test.
 - [x] Implement full Japanese hiragana/katakana/digraph/romaji G2P rules in `v3-g2p` wired as fallback into `v3-daisy`, verified differentially at **100% parity** against real Yamaha `g2pa3_JPN.dll` (`oracle_probe.exe --test-g2p` + `tools/dsp_diff/verify_g2p.py`).
 
 **Exit Gate:** Parse real multi-track VSQ3/VSQ4 projects cleanly and match `g2pa3_JPN.dll` outputs on 100% of Japanese kana test vectors.
@@ -96,5 +96,16 @@ We first achieve an audible end-to-end clean-room pipeline using real local VOCA
 - [x] End-to-end drop-in test of `build/dll/DSE3.dll` directly underneath real Yamaha `DSCL3.dll` (`CRtSynthesis::OpenSynthesizer -> DoSynthesis -> CWaveFile`) with `DSESetVVoiceTable` CompID routing verified on Windows host (`oracle_probe.exe --test-dscl`).
 - [x] Expose clean reusable engine, session, and batch/streaming APIs for downstream consumers:
   - High-level `VocaloidSession`, `RenderStats`, and `discover_voicebanks` facade in `v3-dse` (`crates/dse/src/session.rs`) with both `i16` and normalized `f32` buffers + cached `VoiceBank` reuse
-  - Fast CLI (`v3-reimpl render-vsqx --json`, `list-voices --json`, `g2p`, `inspect-exp`, `inspect-db`, `sing`) ready for MCP / Node / Python / CI integration
-  - Ready for future modern GUI front-end (`egui` / Tauri) or DAW plugin (`nih-plug` / CLAP) without touching `v3-dse` internals.
+  - Fast CLI (`v3-reimpl render-vsqx --json`, `render-mix`, `list-voices --json`, `g2p`, `inspect-exp`, `inspect-db`, `dump-nrpn`, `sing`) ready for MCP / Node / Python / CI integration.
+
+---
+
+## Phase 6 — Fidelity Convergence (`v6.1`), Full-Song Drop-In, Stereo Mix, MCP & Studio GUI
+
+**Goal:** Push audio fidelity further, verify full-song real-Editor `DSCL3.dll` drop-in synthesis, support multi-track stereo mix export, and ship both native MCP integration and a lightweight cross-platform Studio GUI.
+
+- [x] **`v6.1` Fidelity Breakthrough (`crates/dse/src/sms.rs`)**: Harmonic-order (`k >= 4`) `sub_10012D90` OLA decoherence & phase dispersion, low/mid singer residual valley restoration (`80..3500 Hz`), glottal-adduction `DYN` scaling (`dyn_gain^0.42`), authentic `ARTp(vowel -> "Sil")` phrase-ending release, multi-phoneme/coda parsing, and calibrated `CLE` high-shelf — driving 4-track core `MCD` to **`51.15 dB (-2.96 dB)`** (`hatsuyuki_lead = 46.54 dB`, `hatsuyuki_harm = 49.58 dB`), `LSD` to **`12.53 dB`** (`Steady = 11.88 dB`), and 13-track full-suite `MCD` to **`56.01 dB (-4.03 dB)`** / `LSD = 13.64 dB` at **`18.4x RT`**.
+- [x] **Full-Song Real Yamaha `DSCL3.dll -> Rust DSE3.dll` Drop-In Parity**: Upgraded `StreamingSmsEngine` (`crates/dse/src/streaming.rs`) to full `v6.1` parity and added `v3-reimpl dump-nrpn` + `oracle_probe.exe --test-dscl-song`; verified full songs live through real Yamaha `DSCL3.dll` (`codex` 16.72s: `MCD = 51.90 dB`, `V/UV = 96.0%`; `hatsuyuki_lead` 29.24s: `MCD = 49.57 dB`, `LSD = 12.14 dB`, `<=50c = 92.6%`, `V/UV = 96.6%`).
+- [x] **Multi-Track Stereo Mix Export & VSQ3 Writer**: Added `write_stereo_wav_i16` / `encode_wav_i16`, `mix_tracks_stereo_i16` (equal-power pan, `0.1 dB` `<vsUnit>` fader, mute/solo), `v3-reimpl render-mix` with auto-CompID resolution, and lossless `VsqxProject::to_vsq3_xml()`.
+- [x] **Native Rust MCP Server (`v3-reimpl mcp`)**: Zero-dependency stdio JSON-RPC 2.0 server exposing 7 tools (`list_voices`, `g2p_japanese`, `inspect_vsqx`, `render_vsqx`, `render_mix`, `sing_phrase`, `create_vsqx`), verified end-to-end by `tools/dsp_diff/verify_mcp.py`.
+- [x] **Lightweight Cross-Platform Studio GUI (`v3-reimpl studio`)**: Embedded zero-dependency dark-mode DAW UI (HTML5 Canvas Piano Roll, live `v3-g2p` lyric-to-phoneme preview, drawable `DYN`/`PIT`/`BRI`/`GEN`/`BRE`/`CLE`/`OPE`/`POR` CC automation lane, VSQX import/export, WebAudio playback, stereo mix & WAV export), verified end-to-end by `tools/dsp_diff/verify_studio.py`. See [docs/mcp-and-studio-guide.md](docs/mcp-and-studio-guide.md).

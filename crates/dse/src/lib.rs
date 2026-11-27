@@ -16,7 +16,10 @@ use std::f64::consts::TAU;
 use v3_core::{DEFAULT_SAMPLE_RATE, DSE_FRAME_SAMPLES, MidiNote};
 use v3_daisy::{DaisyEvent, DaisyStream};
 
-pub use session::{RenderStats, VocaloidSession, VoiceBankInfo, discover_voicebanks};
+pub use session::{
+    RenderStats, TrackMixStrip, VocaloidSession, VoiceBankInfo, discover_voicebanks,
+    mix_tracks_stereo_i16,
+};
 pub use sms::SmsSynthesizer;
 pub use streaming::StreamingSmsEngine;
 pub use voice::{LoadedUnit, VoiceBank};

@@ -24,7 +24,7 @@ pub struct VoiceBankInfo {
     pub ddb_bytes: u64,
 }
 
-/// Quantitative summary returned after rendering a [`DaisyStream`].
+/// Quantitative summary returned after rendering a [`DaisyStream`] or multi-track mix.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderStats {
     pub sample_rate: u32,
@@ -39,6 +39,17 @@ pub struct RenderStats {
 impl RenderStats {
     /// Compute loudness and throughput statistics from rendered mono 16-bit PCM.
     pub fn from_pcm_i16(sample_rate: u32, pcm: &[i16], elapsed_s: f64) -> Self {
+        Self::from_pcm_channels_i16(sample_rate, 1, pcm, elapsed_s)
+    }
+
+    /// Compute loudness and throughput statistics from mono (`channels=1`) or interleaved stereo (`channels=2`) PCM.
+    pub fn from_pcm_channels_i16(
+        sample_rate: u32,
+        channels: usize,
+        pcm: &[i16],
+        elapsed_s: f64,
+    ) -> Self {
+        let ch = channels.max(1);
         let peak = pcm
             .iter()
             .map(|s| f64::from(s.unsigned_abs()) / 32_768.0)
@@ -55,12 +66,13 @@ impl RenderStats {
                 .sum();
             (sum_sq / (pcm.len() as f64)).sqrt()
         };
-        let duration_s = (pcm.len() as f64) / f64::from(sample_rate.max(1));
+        let frames = pcm.len() / ch;
+        let duration_s = (frames as f64) / f64::from(sample_rate.max(1));
         let render_ms = elapsed_s * 1000.0;
         let realtime_factor = duration_s / elapsed_s.max(1e-6);
         Self {
             sample_rate,
-            sample_count: pcm.len(),
+            sample_count: frames,
             duration_s,
             peak_dbfs: 20.0 * peak.max(1e-12).log10(),
             rms_dbfs: 20.0 * rms.max(1e-12).log10(),
@@ -68,6 +80,87 @@ impl RenderStats {
             realtime_factor,
         }
     }
+}
+
+/// Per-track stereo mix parameters matching VOCALOID3 `<vsUnit>` mixer strips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackMixStrip {
+    /// MIDI-style pan: `0` = hard left, `64` = center, `127` = hard right.
+    pub pan: u8,
+    /// Mixer fader volume in `0.1 dB` units (e.g. `0` = 0.0 dB, `-60` = -6.0 dB, `<= -898` = mute).
+    pub vol_tenth_db: i32,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+impl Default for TrackMixStrip {
+    fn default() -> Self {
+        Self {
+            pan: 64,
+            vol_tenth_db: 0,
+            mute: false,
+            solo: false,
+        }
+    }
+}
+
+/// Mix multiple mono `i16` vocal stems into an interleaved stereo (`L, R, L, R, ...`) `i16` master
+/// honoring `<vsUnit>` equal-power pan, `0.1 dB` fader gain, mute, and solo rules.
+pub fn mix_tracks_stereo_i16(stems: &[(&[i16], TrackMixStrip)]) -> Vec<i16> {
+    let any_solo = stems.iter().any(|(_, st)| st.solo);
+    let max_len = stems
+        .iter()
+        .filter(|(_, st)| if any_solo { st.solo } else { !st.mute })
+        .map(|(pcm, _)| pcm.len())
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        return Vec::new();
+    }
+
+    let mut mix_l = vec![0.0_f64; max_len];
+    let mut mix_r = vec![0.0_f64; max_len];
+
+    for &(pcm, strip) in stems {
+        let active = if any_solo { strip.solo } else { !strip.mute };
+        if !active || strip.vol_tenth_db <= -898 {
+            continue;
+        }
+        let vol_db = (strip.vol_tenth_db as f64) * 0.1;
+        let gain = 10.0_f64.powf(vol_db / 20.0);
+        // Equal-power pan law normalized so pan=64 gives 1.0 on both L & R (mono-compatible center).
+        let pan_norm = (f64::from(strip.pan.min(127)) / 127.0).clamp(0.0, 1.0);
+        let theta = pan_norm * std::f64::consts::FRAC_PI_2;
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let gl = theta.cos() * sqrt2 * gain;
+        let gr = theta.sin() * sqrt2 * gain;
+        for (i, &s) in pcm.iter().enumerate() {
+            let x = f64::from(s) / 32_768.0;
+            mix_l[i] += x * gl;
+            mix_r[i] += x * gr;
+        }
+    }
+
+    // Gentle headroom protection if summed multi-track peaks exceed -0.3 dBFS.
+    let peak = mix_l
+        .iter()
+        .chain(mix_r.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let master_scale = if peak > 0.96 { 0.96 / peak } else { 1.0 };
+
+    let mut interleaved = Vec::with_capacity(max_len * 2);
+    for i in 0..max_len {
+        let l = (mix_l[i] * master_scale * 32_765.0)
+            .clamp(-32_765.0, 32_765.0)
+            .round() as i16;
+        let r = (mix_r[i] * master_scale * 32_765.0)
+            .clamp(-32_765.0, 32_765.0)
+            .round() as i16;
+        interleaved.push(l);
+        interleaved.push(r);
+    }
+    interleaved
 }
 
 /// Recursively discover all installed VOCALOID3 voicebanks under `search_root`.
@@ -251,5 +344,70 @@ mod tests {
         assert_eq!(list[0].comp_id, "COMP1234");
         assert_eq!(list[0].ddi_bytes, 3);
         assert_eq!(list[0].ddb_bytes, 6);
+    }
+
+    #[test]
+    fn stereo_mix_respects_pan_vol_mute_and_solo() {
+        let s_left = vec![10_000i16; 4];
+        let s_right = vec![10_000i16; 4];
+        let s_muted = vec![20_000i16; 4];
+
+        let mixed = mix_tracks_stereo_i16(&[
+            (
+                &s_left,
+                TrackMixStrip {
+                    pan: 0,
+                    vol_tenth_db: 0,
+                    mute: false,
+                    solo: false,
+                },
+            ),
+            (
+                &s_right,
+                TrackMixStrip {
+                    pan: 127,
+                    vol_tenth_db: -60, // -6.0 dB (~0.501x)
+                    mute: false,
+                    solo: false,
+                },
+            ),
+            (
+                &s_muted,
+                TrackMixStrip {
+                    pan: 64,
+                    vol_tenth_db: 0,
+                    mute: true,
+                    solo: false,
+                },
+            ),
+        ]);
+        assert_eq!(mixed.len(), 8);
+        // Left channel gets full s_left (~14142), right channel gets ~0.501 * 14142 (~7088).
+        assert!(mixed[0] > 13_500 && mixed[0] < 14_800, "L={}", mixed[0]);
+        assert!(mixed[1] > 6_700 && mixed[1] < 7_500, "R={}", mixed[1]);
+
+        // Solo isolates only soloed track.
+        let solo_mix = mix_tracks_stereo_i16(&[
+            (
+                &s_left,
+                TrackMixStrip {
+                    pan: 64,
+                    vol_tenth_db: 0,
+                    mute: false,
+                    solo: false,
+                },
+            ),
+            (
+                &s_right,
+                TrackMixStrip {
+                    pan: 127,
+                    vol_tenth_db: 0,
+                    mute: false,
+                    solo: true,
+                },
+            ),
+        ]);
+        assert_eq!(solo_mix[0], 0);
+        assert!(solo_mix[1] > 13_500);
     }
 }

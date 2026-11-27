@@ -1,21 +1,29 @@
-//! Headless CLI entry point for `vocaloid-reimpl`.
+//! Headless CLI, native MCP server, and built-in Studio GUI entry point for `vocaloid-reimpl`.
 //!
-//! All synthesis logic lives in the library crates (`v3-*`) so future GUI editors,
-//! DAW plugins, or MCP servers can embed the exact same pipeline.
+//! All synthesis logic lives in the library crates (`v3-*`) so CLI, MCP, GUI editors,
+//! and drop-in `DSE3.dll` hosts share the exact same pipeline.
+
+mod mcp;
+mod mini_json;
+mod studio;
 
 use std::env;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use v3_core::{
     DEFAULT_SAMPLE_RATE, DEFAULT_TICKS_PER_BEAT, MidiNote, NoteEvent, NoteStyle, TempoEvent,
-    write_mono_wav_i16,
+    write_mono_wav_i16, write_stereo_wav_i16,
 };
-use v3_daisy::{compile_musical_part, compile_project_track};
+use v3_daisy::{compile_musical_part, compile_project_track, encode_event_to_nrpn};
 use v3_dbm::{
     DdbChunk, DdbReader, DdiChunk, DdiFile, ExpressionCatalog, VvdMetadata,
     discover_voicebank_bundle,
 };
 use v3_dse::{
-    DseEngine, DseStaticConfig, RenderStats, VocaloidSession, discover_voicebanks,
+    DseEngine, DseStaticConfig, RenderStats, TrackMixStrip, VocaloidSession, discover_voicebanks,
+    mix_tracks_stereo_i16,
 };
 use v3_g2p::{JapanesePhonemizer, Phonemizer};
 use v3_vsqx::{MusicalPart, VsqxProject};
@@ -32,6 +40,10 @@ fn print_usage() {
            v3-reimpl inspect-exp <expdbdir>\n\
            v3-reimpl sing --voice <dir> --phonemes \"a,i,M,e,o\" --notes \"60,62,64,65,67\" [--bpm 120] -o <out.wav>\n\
            v3-reimpl render-vsqx <project.vsqx> --voice <dir> [--track 0] [--keep-lead-in] [--json] -o <out.wav>\n\
+           v3-reimpl render-mix <project.vsqx> --voice <dir> [--voice-dir <voicedb-root>] [--keep-lead-in] [--json] -o <out-stereo.wav>\n\
+           v3-reimpl dump-nrpn <project.vsqx> [--track 0] [--keep-lead-in] -o <events.bin>\n\
+           v3-reimpl mcp [--voice-dir <voicedb-root>]\n\
+           v3-reimpl studio [--host 127.0.0.1] [--port 7860] [--voice-dir <voicedb-root>]\n\
            v3-reimpl render-smoke <output.wav>"
     );
 }
@@ -505,6 +517,247 @@ fn cmd_render_vsqx(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_render_mix(args: &[String]) -> Result<(), String> {
+    let vsqx_path = args.first().ok_or("missing <project.vsqx>")?;
+    let mut default_voice: Option<&str> = None;
+    let mut voice_db_root: Option<&str> = None;
+    let mut out_wav: Option<&str> = None;
+    let mut keep_lead_in = false;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                i += 1;
+                default_voice = args.get(i).map(String::as_str);
+            }
+            "--voice-dir" => {
+                i += 1;
+                voice_db_root = args.get(i).map(String::as_str);
+            }
+            "--keep-lead-in" => keep_lead_in = true,
+            "--json" => as_json = true,
+            "-o" | "--out" => {
+                i += 1;
+                out_wav = args.get(i).map(String::as_str);
+            }
+            other => return Err(format!("unknown render-mix option: {other}")),
+        }
+        i += 1;
+    }
+
+    let out_wav = out_wav.ok_or("missing -o <out-stereo.wav>")?;
+    if default_voice.is_none() && voice_db_root.is_none() {
+        return Err("missing --voice <dir> (or --voice-dir <voicedb-root>)".into());
+    }
+
+    let proj = VsqxProject::from_file(vsqx_path).map_err(|e| e.to_string())?;
+    if proj.tracks.is_empty() {
+        return Err(format!("no vocal tracks found in {vsqx_path}"));
+    }
+
+    let discovered = voice_db_root.map(discover_voicebanks).unwrap_or_default();
+    let fallback_voice: PathBuf = default_voice
+        .map(PathBuf::from)
+        .or_else(|| discovered.first().map(|v| v.root_dir.clone()))
+        .ok_or("could not resolve any voicebank directory")?;
+
+    let t0 = std::time::Instant::now();
+    let mut session = VocaloidSession::new(DEFAULT_SAMPLE_RATE);
+    let mut rendered_stems: Vec<(Vec<i16>, TrackMixStrip, String, String)> = Vec::new();
+
+    for (idx, tr) in proj.tracks.iter().enumerate() {
+        let Some(stream) = compile_project_track(&proj, idx, !keep_lead_in) else {
+            continue;
+        };
+        if stream.events.is_empty() {
+            continue;
+        }
+        let strip = proj
+            .mixer_units
+            .iter()
+            .find(|u| u.track_no == tr.track_no)
+            .map(|u| TrackMixStrip {
+                pan: u.pan,
+                vol_tenth_db: u.vol,
+                mute: u.mute,
+                solo: u.solo,
+            })
+            .unwrap_or_default();
+
+        // Auto-resolve per-track CompID from first singer event -> <vVoiceTable> -> discovered VoiceDB.
+        let track_voice = tr
+            .parts
+            .iter()
+            .flat_map(|p| p.singers.iter())
+            .next()
+            .and_then(|sg| {
+                proj.voices
+                    .iter()
+                    .find(|v| v.bank_select == sg.bank_select && v.program_change == sg.program_change)
+            })
+            .and_then(|ve| {
+                discovered
+                    .iter()
+                    .find(|d| d.comp_id.eq_ignore_ascii_case(&ve.comp_id))
+                    .map(|d| d.root_dir.clone())
+            })
+            .unwrap_or_else(|| fallback_voice.clone());
+
+        let (pcm, _, vname) = session
+            .render_stream_i16(&track_voice, &stream, 350.0)
+            .map_err(|e| e.to_string())?;
+        rendered_stems.push((pcm, strip, tr.name.clone(), vname));
+    }
+
+    if rendered_stems.is_empty() {
+        return Err("all tracks in project were empty".into());
+    }
+
+    let mix_refs: Vec<(&[i16], TrackMixStrip)> = rendered_stems
+        .iter()
+        .map(|(pcm, strip, _, _)| (pcm.as_slice(), *strip))
+        .collect();
+    let stereo = mix_tracks_stereo_i16(&mix_refs);
+    write_stereo_wav_i16(out_wav, DEFAULT_SAMPLE_RATE, &stereo).map_err(|e| e.to_string())?;
+    let stats = RenderStats::from_pcm_channels_i16(
+        DEFAULT_SAMPLE_RATE,
+        2,
+        &stereo,
+        t0.elapsed().as_secs_f64(),
+    );
+
+    if as_json {
+        println!(
+            "{{\"project\": \"{}\", \"tracks_mixed\": {}, \"channels\": 2, \"sample_rate\": {}, \"frames\": {}, \"duration_s\": {:.3}, \"peak_dbfs\": {:.2}, \"rms_dbfs\": {:.2}, \"render_ms\": {:.1}, \"realtime_factor\": {:.1}, \"out_wav\": \"{}\"}}",
+            json_escape(&proj.seq_name),
+            rendered_stems.len(),
+            stats.sample_rate,
+            stats.sample_count,
+            stats.duration_s,
+            stats.peak_dbfs,
+            stats.rms_dbfs,
+            stats.render_ms,
+            stats.realtime_factor,
+            json_escape(out_wav),
+        );
+    } else {
+        println!(
+            "project    : {:?} (stereo mix of {} vocal track(s))",
+            proj.seq_name,
+            rendered_stems.len()
+        );
+        for (idx, (_, strip, tname, vname)) in rendered_stems.iter().enumerate() {
+            println!(
+                "  track {:2} : {:?} | voice={} | pan={} vol={:+.1}dB mute={} solo={}",
+                idx,
+                tname,
+                vname,
+                strip.pan,
+                (strip.vol_tenth_db as f64) * 0.1,
+                strip.mute,
+                strip.solo
+            );
+        }
+        println!(
+            "mixed      : 2ch stereo, {} frames ({:.2}s), peak={:.2} dBFS, rms={:.2} dBFS, render={:.0}ms ({:.1}x RT) -> {out_wav}",
+            stats.sample_count,
+            stats.duration_s,
+            stats.peak_dbfs,
+            stats.rms_dbfs,
+            stats.render_ms,
+            stats.realtime_factor
+        );
+    }
+    Ok(())
+}
+
+fn cmd_dump_nrpn(args: &[String]) -> Result<(), String> {
+    let vsqx_path = args.first().ok_or("missing <project.vsqx>")?;
+    let mut track_idx: usize = 0;
+    let mut keep_lead_in = false;
+    let mut out_bin: Option<&str> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--track" => {
+                i += 1;
+                track_idx = args
+                    .get(i)
+                    .ok_or("missing value after --track")?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?;
+            }
+            "--keep-lead-in" => keep_lead_in = true,
+            "-o" | "--out" => {
+                i += 1;
+                out_bin = args.get(i).map(String::as_str);
+            }
+            other => return Err(format!("unknown dump-nrpn option: {other}")),
+        }
+        i += 1;
+    }
+    let out_bin = out_bin.ok_or("missing -o <events.bin>")?;
+    let proj = VsqxProject::from_file(vsqx_path).map_err(|e| e.to_string())?;
+    let stream = compile_project_track(&proj, track_idx, !keep_lead_in)
+        .ok_or_else(|| format!("track {track_idx} not found in {vsqx_path}"))?;
+
+    // Encode each DaisyEvent with 50 ms VOCALOID3 presend delay (matching CRtSynthesis::DoSynthesis).
+    let mut encoded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(stream.events.len());
+    let mut max_end_ms = 500u32;
+    for ev in &stream.events {
+        let ev_ms = ev.time_ms().round().max(0.0) as u32;
+        let presend_ms: u16 = ev_ms.min(50) as u16;
+        let send_t = ev_ms.saturating_sub(u32::from(presend_ms));
+        let pkts = encode_event_to_nrpn(ev, presend_ms);
+        let mut raw = Vec::with_capacity(pkts.len() * 3);
+        for p in pkts {
+            raw.push(p.status);
+            raw.push(p.data1);
+            raw.push(p.data2);
+        }
+        if !raw.is_empty() {
+            encoded.push((send_t, raw));
+        }
+        if let v3_daisy::DaisyEvent::NoteOn {
+            time_ms,
+            duration_ms,
+            ..
+        } = ev
+        {
+            let end = (*time_ms + *duration_ms + 350.0).ceil().max(500.0) as u32;
+            if end > max_end_ms {
+                max_end_ms = end;
+            }
+        }
+    }
+    encoded.sort_by_key(|(t, _)| *t);
+
+    let mut fp = File::create(out_bin).map_err(|e| e.to_string())?;
+    fp.write_all(&0x5633_4E52u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    fp.write_all(&max_end_ms.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    fp.write_all(&(encoded.len() as u32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    for (t_ms, raw) in &encoded {
+        fp.write_all(&t_ms.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        fp.write_all(&(raw.len() as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        fp.write_all(raw).map_err(|e| e.to_string())?;
+    }
+    fp.flush().map_err(|e| e.to_string())?;
+    println!(
+        "dumped {} NRPN events (total_ms={}) -> {out_bin}",
+        encoded.len(),
+        max_end_ms
+    );
+    Ok(())
+}
+
 fn report_audio_stats(voice_name: &str, stats: &RenderStats, out_wav: &str) {
     println!(
         "rendered   : voice={voice_name}, {} samples ({:.2}s), peak={:.2} dBFS, rms={:.2} dBFS, render={:.0}ms ({:.1}x RT) -> {out_wav}",
@@ -596,6 +849,10 @@ fn main() -> ExitCode {
         },
         Some("sing") => cmd_sing(&args[2..]),
         Some("render-vsqx") => cmd_render_vsqx(&args[2..]),
+        Some("render-mix") => cmd_render_mix(&args[2..]),
+        Some("dump-nrpn") => cmd_dump_nrpn(&args[2..]),
+        Some("mcp") => mcp::run_mcp_server(&args[2..]),
+        Some("studio") => studio::run_studio_server(&args[2..]),
         Some("render-smoke") => match args.get(2) {
             Some(out) => cmd_render_smoke(out),
             None => Err("missing <output.wav>".into()),

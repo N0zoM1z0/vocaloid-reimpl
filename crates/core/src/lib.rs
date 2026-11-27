@@ -156,14 +156,15 @@ impl From<io::Error> for V3Error {
     }
 }
 
-/// Write mono 16-bit signed PCM audio to a standard RIFF/WAVE file.
-pub fn write_mono_wav_i16(
-    path: impl AsRef<Path>,
+/// Encode 16-bit signed PCM (`num_channels` = 1 mono or 2 interleaved stereo) into RIFF/WAVE bytes.
+pub fn encode_wav_i16(
     sample_rate: u32,
+    num_channels: u16,
     samples: &[i16],
-) -> Result<(), V3Error> {
-    let mut file = File::create(path)?;
-    let num_channels: u16 = 1;
+) -> Result<Vec<u8>, V3Error> {
+    if num_channels == 0 {
+        return Err(V3Error::InvalidFormat("WAV num_channels must be >= 1".into()));
+    }
     let bits_per_sample: u16 = 16;
     let byte_rate: u32 = sample_rate * u32::from(num_channels) * u32::from(bits_per_sample / 8);
     let block_align: u16 = num_channels * (bits_per_sample / 8);
@@ -171,24 +172,55 @@ pub fn write_mono_wav_i16(
         .map_err(|_| V3Error::InvalidFormat("WAV payload exceeds 4 GiB RIFF limit".into()))?;
     let riff_size: u32 = 36 + data_bytes;
 
-    file.write_all(b"RIFF")?;
-    file.write_all(&riff_size.to_le_bytes())?;
-    file.write_all(b"WAVE")?;
+    let mut buf = Vec::with_capacity(44 + samples.len() * 2);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
 
-    file.write_all(b"fmt ")?;
-    file.write_all(&16u32.to_le_bytes())?;
-    file.write_all(&1u16.to_le_bytes())?; // PCM
-    file.write_all(&num_channels.to_le_bytes())?;
-    file.write_all(&sample_rate.to_le_bytes())?;
-    file.write_all(&byte_rate.to_le_bytes())?;
-    file.write_all(&block_align.to_le_bytes())?;
-    file.write_all(&bits_per_sample.to_le_bytes())?;
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&num_channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
 
-    file.write_all(b"data")?;
-    file.write_all(&data_bytes.to_le_bytes())?;
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
     for &sample in samples {
-        file.write_all(&sample.to_le_bytes())?;
+        buf.extend_from_slice(&sample.to_le_bytes());
     }
+    Ok(buf)
+}
+
+/// Write mono 16-bit signed PCM audio to a standard RIFF/WAVE file.
+pub fn write_mono_wav_i16(
+    path: impl AsRef<Path>,
+    sample_rate: u32,
+    samples: &[i16],
+) -> Result<(), V3Error> {
+    let bytes = encode_wav_i16(sample_rate, 1, samples)?;
+    let mut file = File::create(path)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Write interleaved stereo (L, R, L, R, ...) 16-bit signed PCM audio to a standard RIFF/WAVE file.
+pub fn write_stereo_wav_i16(
+    path: impl AsRef<Path>,
+    sample_rate: u32,
+    interleaved_lr: &[i16],
+) -> Result<(), V3Error> {
+    if !interleaved_lr.len().is_multiple_of(2) {
+        return Err(V3Error::InvalidFormat(
+            "stereo WAV sample buffer must have an even number of samples".into(),
+        ));
+    }
+    let bytes = encode_wav_i16(sample_rate, 2, interleaved_lr)?;
+    let mut file = File::create(path)?;
+    file.write_all(&bytes)?;
     file.flush()?;
     Ok(())
 }
@@ -214,5 +246,18 @@ mod tests {
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(bytes.len(), 44 + DSE_FRAME_SAMPLES * 2);
+    }
+
+    #[test]
+    fn write_stereo_wav_header_has_2_channels() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("v3_core_stereo_test.wav");
+        let lr = vec![1000i16, -1000i16, 2000i16, -2000i16];
+        write_stereo_wav_i16(&path, DEFAULT_SAMPLE_RATE, &lr).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 2);
+        assert_eq!(bytes.len(), 44 + lr.len() * 2);
     }
 }

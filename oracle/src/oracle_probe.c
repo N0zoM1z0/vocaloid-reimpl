@@ -403,6 +403,153 @@ static int test_dscl_with_dropin_dse(const wchar_t *runtime_dir, const wchar_t *
     return (open_ok && dbm_rc == 0 && synth_ok && peak > 500) ? 0 : 1;
 }
 
+static int test_dscl_song(const wchar_t *runtime_dir, const wchar_t *dse_dll_path,
+                          const char *voice_dir, const wchar_t *events_bin_path,
+                          const wchar_t *out_wav_path) {
+    FILE *efp = _wfopen(events_bin_path, L"rb");
+    if (!efp) {
+        fprintf(stderr, "[FAIL] Cannot open NRPN events file %ls\n", events_bin_path);
+        return 1;
+    }
+    uint32_t hdr[3] = {0, 0, 0};
+    if (fread(hdr, sizeof(uint32_t), 3, efp) != 3 || hdr[0] != 0x56334E52u) {
+        fprintf(stderr, "[FAIL] Invalid NRPN events header (magic=0x%08x)\n", hdr[0]);
+        fclose(efp);
+        return 1;
+    }
+    uint32_t total_ms = hdr[1];
+    uint32_t ev_count = hdr[2];
+    printf("[DSCL-SONG] Loaded event header: total_ms=%u events=%u\n", total_ms, ev_count);
+    fflush(stdout);
+
+    SetDllDirectoryW(runtime_dir);
+    wchar_t dscl_path[MAX_PATH];
+    _snwprintf(dscl_path, MAX_PATH, L"%ls\\DSCL3.dll", runtime_dir);
+    HMODULE dscl = LoadLibraryW(dscl_path);
+    if (!dscl) {
+        fprintf(stderr, "[FAIL] LoadLibraryW(%ls) failed: win32=%lu\n",
+                dscl_path, (unsigned long)GetLastError());
+        fclose(efp);
+        return 1;
+    }
+
+    RtSynthCtorFn ctor = (RtSynthCtorFn)(uintptr_t)GetProcAddress(dscl, "??0CRtSynthesis@@QAE@XZ");
+    RtSynthDtorFn dtor = (RtSynthDtorFn)(uintptr_t)GetProcAddress(dscl, "??1CRtSynthesis@@UAE@XZ");
+    RtSynthOpenFn open_syn = (RtSynthOpenFn)(uintptr_t)GetProcAddress(dscl, "?OpenSynthesizer@CRtSynthesis@@QAEHPB_WN@Z");
+    RtSynthCloseFn close_syn = (RtSynthCloseFn)(uintptr_t)GetProcAddress(dscl, "?CloseSynthesizer@CRtSynthesis@@QAEHXZ");
+    RtSynthSetDbmFn set_dbm = (RtSynthSetDbmFn)(uintptr_t)GetProcAddress(dscl, "?SetDBMPath@CRtSynthesis@@QAEHPBD0@Z");
+    MidiBufCtorFn mb_ctor = (MidiBufCtorFn)(uintptr_t)GetProcAddress(dscl, "??0CDaisyMidiBuffer@@QAE@XZ");
+    MidiBufDtorFn mb_dtor = (MidiBufDtorFn)(uintptr_t)GetProcAddress(dscl, "??1CDaisyMidiBuffer@@UAE@XZ");
+    MidiBufCreateFn mb_create = (MidiBufCreateFn)(uintptr_t)GetProcAddress(dscl, "?Create@CDaisyMidiBuffer@@QAEHHKH@Z");
+    MidiBufAddEventFn mb_add = (MidiBufAddEventFn)(uintptr_t)GetProcAddress(dscl, "?AddEvent@CDaisyMidiBuffer@@IAEHKPAEKJ@Z");
+    MidiBufSetEndMsFn mb_set_end = (MidiBufSetEndMsFn)(uintptr_t)GetProcAddress(dscl, "?SetMPEndTimePosition@CDaisyMidiBuffer@@QAEXK@Z");
+    WaveFileCtorFn wf_ctor = (WaveFileCtorFn)(uintptr_t)GetProcAddress(dscl, "??0CWaveFile@@QAE@K@Z");
+    WaveFileDtorFn wf_dtor = (WaveFileDtorFn)(uintptr_t)GetProcAddress(dscl, "??1CWaveFile@@UAE@XZ");
+    WaveFileGetTotalFn wf_total = (WaveFileGetTotalFn)(uintptr_t)GetProcAddress(dscl, "?GetTotalSamples@CWaveFile@@QAEKXZ");
+    WaveFileSeekFn wf_seek = (WaveFileSeekFn)(uintptr_t)GetProcAddress(dscl, "?SeekSample@CWaveFile@@QAEHJH@Z");
+    WaveFileReadSampleFn wf_read = (WaveFileReadSampleFn)(uintptr_t)GetProcAddress(dscl, "?ReadSample@CWaveFile@@QAEHAAK0@Z");
+    RtSynthDoSynthFn do_synth = (RtSynthDoSynthFn)(uintptr_t)GetProcAddress(dscl, "?DoSynthesis@CRtSynthesis@@QAEHPAVCDaisyMidiBuffer@@PAVCWaveFile@@KK_NPBD2MM@Z");
+
+    if (!ctor || !dtor || !open_syn || !close_syn || !set_dbm || !mb_ctor || !mb_create || !mb_add || !mb_set_end || !wf_ctor || !do_synth) {
+        fprintf(stderr, "[FAIL] Missing required DSCL3.dll exports\n");
+        fclose(efp);
+        FreeLibrary(dscl);
+        return 1;
+    }
+
+    void *rts = calloc(1, 8192);
+    ctor(rts);
+    int open_ok = open_syn(rts, dse_dll_path, 20008017.0);
+    printf("[DSCL-SONG] OpenSynthesizer(%ls) -> %d\n", dse_dll_path, open_ok);
+    if (!open_ok) {
+        fclose(efp);
+        dtor(rts);
+        free(rts);
+        FreeLibrary(dscl);
+        return 1;
+    }
+    const char *vdir = voice_dir ? voice_dir : "D:\\Vocaloid\\VoiceDB";
+    int dbm_rc = set_dbm(rts, "SOFTWARE\\VCLDASGN3\\%s", vdir);
+    printf("[DSCL-SONG] SetDBMPath(%s) -> %d\n", vdir, dbm_rc);
+
+    void *mbuf = calloc(1, 1024);
+    void *wfile = calloc(1, 4096);
+    mb_ctor(mbuf);
+    uint32_t cap_samples = (uint32_t)(((uint64_t)total_ms + 4000u) * 44100u / 1000u);
+    if (cap_samples < 262144u) cap_samples = 262144u;
+    wf_ctor(wfile, cap_samples);
+    int synth_ok = 0;
+    int32_t peak = 0;
+    if (mb_create(mbuf, 1, 50, 0)) {
+        /* Anchor buffer start at t=0 ms so CWaveFile output aligns from t=0 with reference WAV.
+           CDaisyMidiBuffer::AddEvent(flags, data, len, time_ms): arg4 is the event timestamp in ms! */
+        uint8_t start_cc[3] = { 0xB0, 0x07, 0x64 };
+        mb_add(mbuf, 0, start_cc, 3, 0);
+        uint8_t raw_buf[4096];
+        uint32_t added = 0;
+        for (uint32_t i = 0; i < ev_count; ++i) {
+            uint32_t meta[2] = {0, 0};
+            if (fread(meta, sizeof(uint32_t), 2, efp) != 2) break;
+            uint32_t t_ms = meta[0];
+            uint32_t blen = meta[1];
+            if (blen == 0 || blen > sizeof(raw_buf)) {
+                fseek(efp, (long)blen, SEEK_CUR);
+                continue;
+            }
+            if (fread(raw_buf, 1, blen, efp) != blen) break;
+            mb_add(mbuf, 0, raw_buf, blen, (int32_t)t_ms);
+            ++added;
+        }
+        uint8_t end_cc[3] = { 0xB0, 0x7B, 0x00 };
+        mb_add(mbuf, 0, end_cc, 3, (int32_t)total_ms);
+        mb_set_end(mbuf, total_ms);
+        ((uint32_t *)mbuf)[15] = total_ms;
+        printf("[DSCL-SONG] Queued %u NRPN events; calling DoSynthesis(44100 Hz, %u ms)...\n", added, total_ms);
+        fflush(stdout);
+        synth_ok = do_synth(rts, mbuf, wfile, 44100, total_ms, 0, NULL, 0, 0.0f, 0.0f);
+        printf("[DSCL-SONG] DoSynthesis -> %d\n", synth_ok);
+        fflush(stdout);
+        if (synth_ok && wf_total && wf_seek && wf_read) {
+            uint32_t total = wf_total(wfile);
+            printf("[DSCL-SONG] CWaveFile GetTotalSamples() = %u (%.2fs)\n", total, (double)total / 44100.0);
+            fflush(stdout);
+            if (total > 0 && total < 20000000u) {
+                int16_t *pcm = (int16_t *)calloc(total, sizeof(int16_t));
+                wf_seek(wfile, 0, 0);
+                uint32_t got = 0;
+                for (uint32_t i = 0; i < total; ++i) {
+                    uint32_t sl = 0, sr_s = 0;
+                    if (!wf_read(wfile, &sl, &sr_s)) break;
+                    int16_t s = (int16_t)(sl & 0xFFFF);
+                    pcm[i] = s;
+                    int32_t v = s < 0 ? -s : s;
+                    if (v > peak) peak = v;
+                    ++got;
+                }
+                printf("[DSCL-SONG] Read %u samples, peak=%d\n", got, peak);
+                fflush(stdout);
+                if (out_wav_path && got > 0) {
+                    int wrc = write_mono_wav16(out_wav_path, pcm, got, 44100);
+                    printf("[DSCL-SONG] Wrote WAV -> %ls (rc=%d)\n", out_wav_path, wrc);
+                }
+                free(pcm);
+            }
+        }
+    }
+    fclose(efp);
+    wf_dtor(wfile);
+    mb_dtor(mbuf);
+    free(wfile);
+    free(mbuf);
+
+    int close_rc = close_syn(rts);
+    printf("[DSCL-SONG] CloseSynthesizer() -> %d\n", close_rc);
+    dtor(rts);
+    free(rts);
+    FreeLibrary(dscl);
+    return (open_ok && dbm_rc == 0 && synth_ok && peak > 500) ? 0 : 1;
+}
+
 static int test_g2p_corpus(const wchar_t *runtime_dir, const wchar_t *corpus_path) {
     SetDllDirectoryW(runtime_dir);
     wchar_t dll_path[MAX_PATH];
@@ -490,6 +637,14 @@ int wmain(int argc, wchar_t **argv) {
 
     if (argc >= 4 && wcscmp(argv[1], L"--test-g2p") == 0) {
         int res = test_g2p_corpus(argv[2], argv[3]);
+        fflush(stdout);
+        return res;
+    }
+
+    if (argc >= 7 && wcscmp(argv[1], L"--test-dscl-song") == 0) {
+        char voice_mb[MAX_PATH];
+        WideCharToMultiByte(CP_ACP, 0, argv[4], -1, voice_mb, MAX_PATH, NULL, NULL);
+        int res = test_dscl_song(argv[2], argv[3], voice_mb, argv[5], argv[6]);
         fflush(stdout);
         return res;
     }

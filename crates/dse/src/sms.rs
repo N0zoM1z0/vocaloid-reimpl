@@ -161,13 +161,16 @@ impl SmsSynthesizer {
             return Vec::new();
         }
 
-        // Pre-parse phoneme tokens `(onset_c, vowel)` for lookahead `V -> C` closure planning.
-        let mut parsed_ph: Vec<(Option<String>, String)> = Vec::with_capacity(raw_notes.len());
+        // Pre-parse phoneme tokens `(onset_c, vowel, coda_c)` for lookahead closure planning.
+        // Handles single vowels (`a`), CV (`k a`), CCV/glide clusters (`k' j a` -> `k'`, `a`),
+        // and CVC/nasal codas (`k a N\` -> `k`, `a`, `N\`).
+        let mut parsed_ph: Vec<(Option<String>, String, Option<String>)> =
+            Vec::with_capacity(raw_notes.len());
         let mut prev_v_scan = String::from("Sil");
         for (_, _, _, _, ph_str, _) in &raw_notes {
             let tokens: Vec<&str> = ph_str.split_whitespace().collect();
-            let (oc, vw): (Option<String>, String) = match tokens.as_slice() {
-                [] => (None, "a".to_string()),
+            let (oc, vw, coda): (Option<String>, String, Option<String>) = match tokens.as_slice() {
+                [] => (None, "a".to_string(), None),
                 ["-"] => (
                     None,
                     if prev_v_scan == "Sil" {
@@ -175,12 +178,29 @@ impl SmsSynthesizer {
                     } else {
                         prev_v_scan.clone()
                     },
+                    None,
                 ),
-                [single] => (None, (*single).to_string()),
-                [c, v, ..] => (Some((*c).to_string()), (*v).to_string()),
+                [single] => (None, (*single).to_string(), None),
+                [c, v] => (Some((*c).to_string()), (*v).to_string(), None),
+                many => {
+                    // Find first vowel-like nucleus; tokens before it supply onset consonant,
+                    // trailing token (if distinct, e.g. coda `N\`) supplies closing coda.
+                    let v_idx = many
+                        .iter()
+                        .position(|t| is_japanese_vowel(t))
+                        .unwrap_or(many.len() - 1);
+                    let oc = if v_idx > 0 {
+                        Some(many[v_idx - 1].to_string())
+                    } else {
+                        None
+                    };
+                    let vw = many[v_idx].to_string();
+                    let coda = many.get(v_idx + 1).map(|s| (*s).to_string());
+                    (oc, vw, coda)
+                }
             };
             prev_v_scan = vw.clone();
-            parsed_ph.push((oc, vw));
+            parsed_ph.push((oc, vw, coda));
         }
 
         // Plan phonetic units with consonant pre-onset, dual pitch-layer morphing, and V->C closure.
@@ -284,10 +304,20 @@ impl SmsSynthesizer {
                 Some(ns) => ns > end_frame + 6,
                 None => true,
             };
-            let release_frames = if followed_by_rest { 4 } else { 0 };
+            let release_frames = if followed_by_rest { 2 } else { 0 };
 
-            // Look ahead for Vowel -> Consonant (`V -> C`) closing articulation & plosive oral closure.
-            let (closing_unit, closing_frames, followed_by_plosive) = if !followed_by_rest
+            // Look ahead for explicit coda (`V -> coda`), Vowel -> Consonant (`V -> C`) closing
+            // articulation & plosive oral closure, or authentic `V -> Sil` phrase-ending release.
+            let coda_c = parsed_ph[idx].2.as_deref();
+            let (closing_unit, closing_frames, followed_by_plosive) = if let Some(coda) = coda_c {
+                let is_plosive = is_plosive_or_affricate(coda);
+                let cu = voice.select_articulation(&vowel, coda, f0_f32);
+                let cf = cu
+                    .as_ref()
+                    .map(|u| u.frames.len().min(8).min((dur_frames / 3).max(2)))
+                    .unwrap_or(0);
+                (cu, cf, is_plosive)
+            } else if !followed_by_rest
                 && let Some(next_c) = parsed_ph.get(idx + 1).and_then(|p| p.0.as_deref())
             {
                 let is_plosive = is_plosive_or_affricate(next_c);
@@ -296,6 +326,13 @@ impl SmsSynthesizer {
                 let desired = if is_plosive { 6 } else { 4 };
                 let cf = desired.min(max_close);
                 (cu, cf, is_plosive)
+            } else if followed_by_rest {
+                let cu = voice.select_articulation(&vowel, "Sil", f0_f32);
+                let cf = cu
+                    .as_ref()
+                    .map(|u| u.frames.len().min(12).min((dur_frames / 2).max(2)))
+                    .unwrap_or_else(|| 6usize.min((dur_frames / 2).max(2)));
+                (cu, cf, false)
             } else {
                 (None, 0, false)
             };
@@ -498,11 +535,14 @@ impl SmsSynthesizer {
                     smoothed_f0 += (desired_f0 - smoothed_f0) * 0.72;
                 }
 
-                // Exact DSE3.dll DYN curve (`sub_100190B0` lines 168-172):
-                // log10(1.0 + 9.0 * dyn_norm), normalized to 1.0 at neutral DYN=64.
+                // Calibrated DSE3.dll DYN loudness curve (`sub_100190B0` + `sub_1001A7A0` combined):
+                // Combines `log10(1 + 9*dyn)` with vocal-effort power-law headroom so DYN 45..110
+                // reproduces VOCALOID3's verified ~9 dB dynamic expression span (1.0 at DYN=64).
                 let dyn_val = eval_ctrl_curve(&dyn_pts, t_ms, 64.0).clamp(0.0, 127.0);
                 let dyn_norm = dyn_val / 127.0;
-                let dyn_gain = ((1.0 + 9.0 * dyn_norm).log10() / 5.5_f64.log10()).clamp(0.02, 1.5);
+                let dyn_log = (1.0 + 9.0 * dyn_norm).log10() / 5.5_f64.log10();
+                let dyn_effort = (dyn_val.max(4.0) / 64.0).powf(0.65);
+                let dyn_gain = (dyn_log * dyn_effort).clamp(0.01, 2.2);
                 let vel_gain = (0.75 + (f64::from(note.velocity) / 127.0) * 0.45).clamp(0.5, 1.3);
 
                 let bre_val = eval_ctrl_curve(&bre_pts, t_ms, 0.0).clamp(0.0, 127.0);
@@ -541,11 +581,26 @@ impl SmsSynthesizer {
                     // 3) Smooth late-note tail decay over the back 50% of the note, scaled by `decay` (0..100)
                     let dec_norm = f64::from(note.style.decay.min(100)) / 100.0;
                     let tail_u = ((note_progress - 0.45) / 0.55).clamp(0.0, 1.0);
-                    let dec_mul = 1.0 - (0.14 + 0.34 * dec_norm) * (tail_u * tail_u);
-                    click_ramp * acc_mul * dec_mul
+                    let dec_mul = 1.0 - (0.16 + 0.36 * dec_norm) * (tail_u * tail_u);
+                    // 4) Natural phrase-end taper before a rest so offset loudness tracks VOCALOID3 V->Sil
+                    let rest_taper = if note.release_frames > 0 && note.closing_frames > 0 {
+                        let rem = note.end_frame.saturating_sub(frame_idx);
+                        if rem < note.closing_frames {
+                            let u = (rem as f64) / (note.closing_frames as f64);
+                            0.22 + 0.78 * u.sqrt()
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    click_ramp * acc_mul * dec_mul * rest_taper
                 };
 
                 let total_gain = dyn_gain * vel_gain * phrasing_env;
+                // Glottal adduction: louder vocal effort (`DYN > 64`) increases harmonic energy faster
+                // than stochastic breathiness, while softer singing (`DYN < 64`) stays relatively airy.
+                let voiced_res_gain = dyn_gain.powf(0.42) * vel_gain * phrasing_env;
                 res_out_gain = total_gain;
 
                 // Select active SMS frame(s) and extract authentic SND residual / unvoiced FFT.
@@ -746,7 +801,23 @@ impl SmsSynthesizer {
                         if smooth_delta_db[k].abs() < 0.1 {
                             smooth_delta_db[k] = 0.0;
                         }
-                        let freq = ((k + 1) as f64) * smoothed_f0;
+                        let base_freq = ((k + 1) as f64) * smoothed_f0;
+                        // DSE3.dll `sub_10012D90`-style upper-harmonic phase dispersion (`k >= 4`,
+                        // `freq > 1.4 kHz`): scales smoothly with frequency & harmonic order so
+                        // upper partials match DSE3's natural stochastic harmonic bandwidth.
+                        let freq = if base_freq > 1400.0 && k >= 3 {
+                            let f_disp = ((base_freq - 1400.0) / 2400.0).clamp(0.0, 1.0);
+                            let k_disp = (((k as f64) - 2.0) / 6.0).clamp(0.35, 1.0);
+                            let h = (frame_idx as u32)
+                                .wrapping_mul(2_654_435_761)
+                                ^ ((k as u32) + 1).wrapping_mul(2_246_822_519);
+                            let u = (f64::from(h & 0xFFFF) / 32768.0) - 1.0;
+                            let max_df_hz = 0.36 / (2.0 * (HOP_SAMPLES as f64 / sr));
+                            (base_freq + u * f_disp * k_disp * max_df_hz)
+                                .clamp(80.0, MAX_SYNTH_FREQ_HZ)
+                        } else {
+                            base_freq
+                        };
                         target_freqs[k] = freq;
                         if target_db[k] > -95.0 {
                             target_amps[k] = 10.0_f64.powf(target_db[k] / 20.0) * total_gain;
@@ -790,6 +861,7 @@ impl SmsSynthesizer {
                     } else {
                         // Voiced stochastic residual extraction: subtract recorded FRM2 harmonic
                         // mainlobes from SND FFT -> leaves authentic singer breath & friction!
+                        res_out_gain = voiced_res_gain;
                         extract_voiced_residual_spectrum(
                             &anal_fft,
                             &frame.active_harmonics(),
@@ -931,23 +1003,26 @@ pub(crate) fn extract_voiced_residual_spectrum(
         }
     }
 
-    // Shape residual: suppress low-band harmonic bleed (< 750 Hz) and open smoothly into
-    // natural singer breath & air above 2.8 kHz (`sub_10012D90`).
-    let bre_mul = 0.62 + 2.65 * timbre.bre_norm;
+    // Shape residual: keep a subtle low-band chest/glottal breath floor (`0.08` in 100..650 Hz,
+    // avoiding recorded-F0 bleed while eliminating empty sub-F0 valleys), rise smoothly into
+    // natural vocal-tract aspiration across 1..3.5 kHz (`0.58`), and open air above 4 kHz (`1.45`).
+    let bre_mul = 0.68 + 2.55 * timbre.bre_norm;
     out_half[0] = Complex::ZERO;
     out_half[SYN_BINS - 1] = Complex::ZERO;
     for (b, dst) in out_half.iter_mut().enumerate().take(SYN_BINS - 1).skip(1) {
         let freq = (b as f64) * syn_df;
-        if freq < 750.0 {
+        if freq < 80.0 {
             *dst = Complex::ZERO;
             continue;
         }
-        let hp = ((freq - 750.0) / 1100.0).clamp(0.0, 1.0);
-        let hp_smooth = hp * hp * (3.0 - 2.0 * hp);
-        // Natural voiced-to-breathiness crossover: clean mid presence, open breath air above 4.5 kHz.
-        let hf_open = 0.32 + 1.25 * ((freq - 3200.0) / 3600.0).clamp(0.0, 1.0);
-        let t_gain = 10.0_f64.powf((timbre_db_offset(freq, timbre) * 0.5) / 20.0);
-        *dst = dst.scale(VOICED_RESIDUAL_BASE_GAIN * bre_mul * hp_smooth * hf_open * t_gain);
+        let sub_hp = ((freq - 80.0) / 120.0).clamp(0.0, 1.0);
+        let sub_smooth = sub_hp * sub_hp * (3.0 - 2.0 * sub_hp);
+        let mid_rise = ((freq - 650.0) / 1050.0).clamp(0.0, 1.0);
+        let mid_smooth = mid_rise * mid_rise * (3.0 - 2.0 * mid_rise);
+        let hf_rise = ((freq - 3500.0) / 3400.0).clamp(0.0, 1.0);
+        let band_gain = 0.08 + 0.50 * mid_smooth + 0.88 * hf_rise;
+        let t_gain = 10.0_f64.powf((timbre_db_offset(freq, timbre) * 0.45) / 20.0);
+        *dst = dst.scale(VOICED_RESIDUAL_BASE_GAIN * bre_mul * sub_smooth * band_gain * t_gain);
     }
 }
 
@@ -1090,16 +1165,26 @@ pub(crate) fn eval_frame_harmonics_db(
         };
         *dst = match base_db {
             Some(bdb) => {
-                // Compensate `DSE3.dll` `sub_10012D90` incoherent upper-band OLA attenuation:
-                // DSE3 applies progressive harmonic phase dispersion above 2 kHz before 50%-overlap
-                // Hann OLA, reducing coherent harmonic energy in the 2.2-5.5 kHz formant band by ~2.5 dB.
-                let ola_comp_db = if (1600.0..=7500.0).contains(&freq) {
-                    let x = (freq.ln() - 3600.0_f64.ln()) / 0.48;
-                    -2.4 * (-0.5 * x * x).exp()
+                // Compensate `DSE3.dll` `sub_10012D90` harmonic-order (`k >= 5`) incoherent OLA
+                // attenuation: DSE3 applies progressive phase dispersion starting at harmonic index 5,
+                // so denser low-F0 voices (`k = 8..18` in 2-5 kHz) lose ~6.4 dB coherent peak energy
+                // while high-F0 notes (`k = 4..8`) lose ~1.6 dB; fundamental warmth stays full < 500 Hz.
+                let low_warmth_db = if freq < 500.0 {
+                    let u = ((500.0 - freq) / 320.0).clamp(0.0, 1.0);
+                    1.6 * u
                 } else {
                     0.0
                 };
-                (bdb + timbre_db_offset(freq, timbre) + ola_comp_db + base_gain_db).max(-110.0)
+                let order_factor = (((k as f64) - 2.0) / 9.0).clamp(0.0, 1.0);
+                let ola_depth = -1.6 - 5.0 * order_factor; // -1.6 dB (low k) -> -6.6 dB (k >= 11)
+                let ola_comp_db = if (800.0..=6800.0).contains(&freq) {
+                    let x = (freq.ln() - 3150.0_f64.ln()) / 0.54;
+                    ola_depth * (-0.5 * x * x).exp()
+                } else {
+                    0.0
+                };
+                (bdb + timbre_db_offset(freq, timbre) + low_warmth_db + ola_comp_db + base_gain_db)
+                    .max(-110.0)
             }
             None => -120.0,
         };
@@ -1110,7 +1195,7 @@ pub(crate) fn eval_frame_harmonics_db(
 
 /// Evaluate dual pitch-layer log-frequency morphed harmonic amplitudes in dB.
 #[allow(clippy::too_many_arguments)]
-fn eval_morphed_sustain_db(
+pub(crate) fn eval_morphed_sustain_db(
     lo_unit: &LoadedUnit,
     hi_unit: Option<&LoadedUnit>,
     alpha: f64,
@@ -1164,7 +1249,11 @@ fn eval_morphed_sustain_db(
     n
 }
 
-fn is_plosive_or_affricate(phoneme: &str) -> bool {
+pub(crate) fn is_japanese_vowel(phoneme: &str) -> bool {
+    matches!(phoneme, "a" | "i" | "M" | "e" | "o" | "N\\" | "n" | "m")
+}
+
+pub(crate) fn is_plosive_or_affricate(phoneme: &str) -> bool {
     matches!(
         phoneme,
         "p" | "p'" | "t" | "t'" | "k" | "k'" | "b" | "b'" | "d" | "d'" | "g" | "g'" | "ts" | "tS"
@@ -1172,7 +1261,7 @@ fn is_plosive_or_affricate(phoneme: &str) -> bool {
     )
 }
 
-fn unit_tail_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
+pub(crate) fn unit_tail_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
     let mut sum = 0.0_f64;
     let mut count = 0usize;
     for frm in frames.iter().rev() {
@@ -1200,7 +1289,7 @@ fn unit_tail_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
     }
 }
 
-fn unit_head_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
+pub(crate) fn unit_head_voiced_energy(frames: &[SmsFrame], max_frames: usize) -> f64 {
     let mut sum = 0.0_f64;
     let mut count = 0usize;
     for frm in frames {
@@ -1235,6 +1324,7 @@ pub(crate) fn first_voiced_frame(frames: &[SmsFrame]) -> usize {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub(crate) fn unit_voiced_energy(frames: &[SmsFrame]) -> f64 {
     let mut sum = 0.0_f64;
     let mut count = 0usize;
@@ -1296,7 +1386,7 @@ fn eval_ctrl_curve(pts: &[(f64, i32)], t_ms: f64, default_val: f64) -> f64 {
     f64::from(v0) + (f64::from(v1) - f64::from(v0)) * frac
 }
 
-fn eval_seq_attr(pts: &[(u32, u8)], pos_nrm: u32, default_val: u8) -> u8 {
+pub(crate) fn eval_seq_attr(pts: &[(u32, u8)], pos_nrm: u32, default_val: u8) -> u8 {
     if pts.is_empty() {
         return default_val;
     }
@@ -1402,28 +1492,23 @@ fn eval_envelope_db(harmonics: &[(f32, f32, f32)], query_hz: f64) -> Option<f64>
 
 fn timbre_db_offset(freq_hz: f64, timbre: &TimbreParams) -> f64 {
     let mut db = 0.0_f64;
-    // Vocal effort loudness + upper-formant presence from DYN (`sub_1001A7A0`).
+    // Vocal effort upper-formant presence from DYN (`sub_1001A7A0`).
     let dyn_delta = timbre.dyn_norm - (64.0 / 127.0);
-    db += dyn_delta * 2.2;
-    if freq_hz > 600.0 {
-        let oct = (freq_hz / 600.0).log2().min(3.5);
-        db += dyn_delta * 2.2 * oct;
+    if freq_hz > 800.0 {
+        let oct = (freq_hz / 800.0).log2().min(3.0);
+        db += dyn_delta * 0.95 * oct;
     }
     // BRI: spectral tilt above 1 kHz.
     if freq_hz > 1000.0 {
         let oct = (freq_hz / 1000.0).log2().min(3.5);
         db += ((timbre.bri - 64.0) / 64.0) * 2.5 * oct;
     }
-    // CLE: energy-compensated clarity shelf matching `DSE3.dll` `sub_100122F0`
-    // (sharpens 2.2..6.5 kHz presence while compensating broadband loudness).
+    // CLE: high-shelf clarity boost matching `DSE3.dll` `sub_100122F0`
+    // (lifts 2.5..12 kHz presence & air while gently trimming low-mid heaviness).
     if timbre.cle > 0.5 {
         let cle_n = timbre.cle / 127.0;
-        let bell = if (1800.0..=7200.0).contains(&freq_hz) {
-            1.0 - ((freq_hz - 3800.0).abs() / 3400.0).min(1.0)
-        } else {
-            0.0
-        };
-        db += cle_n * (2.6 * bell - 0.85);
+        let shelf = ((freq_hz - 2400.0) / 3000.0).clamp(0.0, 1.0);
+        db += cle_n * (3.1 * shelf - 0.85);
     }
     // OPE (CC): darkens upper formants when explicitly pulled below 127.
     if freq_hz > 1500.0 && timbre.ope < 126.5 {
@@ -1432,11 +1517,11 @@ fn timbre_db_offset(freq_hz: f64, timbre: &TimbreParams) -> f64 {
         db -= closed * 2.5 * oct;
     }
     // Per-note mouth opening (`<attr id="opening">`, 0..127, 127 = fully open):
-    // dampens upper-formant glare when the note's mouth aperture is partially closed.
+    // subtly softens upper-formant glare when the note's mouth aperture is partially closed.
     if freq_hz > 1600.0 && timbre.note_opening < 126.5 {
         let closed = (127.0 - timbre.note_opening) / 127.0;
-        let oct = (freq_hz / 1600.0).log2().min(2.6);
-        db -= closed * 1.35 * oct;
+        let oct = (freq_hz / 1600.0).log2().min(2.4);
+        db -= closed * 0.85 * oct;
     }
     // High BRE gently softens upper harmonic crispness so breath residual emerges naturally.
     if freq_hz > 2500.0 && timbre.bre_norm > 0.01 {

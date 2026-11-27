@@ -2,8 +2,8 @@
 
 A clean-room **Rust** reimplementation of the **VOCALOID3** synthesis stack (`Vsq3` → `g2pa3` → `dbm3` → `DSCL3` → `DSE3` + `DSE3_DFT`), designed with two first-class delivery targets:
 
-1. **Cross-platform headless CLI & embeddable Rust library** (`v3-reimpl`) — fast offline/streaming synthesis without the legacy 32-bit Windows MFC editor, structured cleanly for future modern GUIs, DAW plugins (CLAP/VST3), or MCP backends.
-2. **Drop-in 32-bit Windows `DSE3.dll` compatibility shim** (`v3-dse-ffi`) — exposes the 27 observed PE32 C exports of `DSE3.dll` over the same Rust DSP core.
+1. **Cross-platform headless CLI, native MCP server, Studio GUI & embeddable Rust library** (`v3-reimpl`) — fast offline/streaming synthesis (`15–26x RT`), multi-track stereo mix export, built-in zero-dependency dark-mode Piano Roll Studio (`v3-reimpl studio`), and stdio JSON-RPC 2.0 MCP server (`v3-reimpl mcp`) without the legacy 32-bit Windows MFC editor.
+2. **Drop-in 32-bit Windows `DSE3.dll` compatibility shim** (`v3-dse-ffi`) — exposes all 27 verified PE32 C exports of `DSE3.dll` over the same `SMS v6.1` Rust DSP core, verified live underneath real Yamaha `DSCL3.dll` on full songs (`MCD = 49.57 dB`, `<=50c = 92.6%`, `V/UV F1 = 96.6%`).
 
 > **Philosophy:** *Get a clean end-to-end vertical slice singing first, then converge iteratively toward original `DSE3.dll` fidelity using automated differential verification.*
 
@@ -39,6 +39,27 @@ cargo run -p v3-cli -- info
 cargo run -p v3-cli -- render-smoke /tmp/v3-smoke.wav
 ```
 
+### Launch the Built-In Cross-Platform Studio GUI
+
+```bash
+cargo build --release --bin v3-reimpl
+target/release/v3-reimpl studio --port 7860 --voice-dir /path/to/VoiceDB
+# Open http://127.0.0.1:7860 in any browser (Piano Roll, CC curves, live G2P, VSQX load/save, WAV playback)
+```
+
+### Run the Native Stdio MCP Server
+
+```bash
+target/release/v3-reimpl mcp --voice-dir /path/to/VoiceDB
+```
+
+### Render Single Track or Multi-Track Stereo Mix
+
+```bash
+target/release/v3-reimpl render-vsqx song.vsqx --voice /path/to/VoiceDB/IA_ROCKS/BDREB7P2KTWKYDC5 -o lead.wav
+target/release/v3-reimpl render-mix song.vsqx --voice-dir /path/to/VoiceDB -o mix-stereo.wav
+```
+
 ### Inspect Local Projects & Voicebanks
 
 ```bash
@@ -65,6 +86,8 @@ mkdir -p re-cache
 ## Documentation
 
 - [Roadmap](ROADMAP.md) — phased execution plan, milestones, and fidelity gates.
+- [MCP Server, Studio GUI & Drop-In Guide](docs/mcp-and-studio-guide.md) — Studio UI, MCP client config, `render-mix`, and full-song `DSCL3.dll` drop-in verification.
+- [DSP Optimizations & Experiments](docs/dsp-optimizations-and-experiments.md) — Quantitative Judge v2 benchmarks (`v6.1`: 4-track `MCD 51.15 dB`, 13-track `MCD 56.01 dB` at `18.4x RT`) and clean-room DSP analysis.
 - [Architecture](docs/architecture.md) — crate dependency graph, real-time/GUI/FFI extension design, and original-module mapping.
 - [Binary Inventory](docs/binary-inventory.md) — pinned PE32 SHA-256 fingerprints, export tables, and RE progress tracker.
 - [Reverse Engineering Workflow](docs/reverse-engineering/README.md) — headless IDA Pro 9.3 workflow, differential oracle rules, and clean-room boundaries.

@@ -113,7 +113,7 @@ impl VoiceBank {
                     {
                         f0_vals.push(f0);
                     }
-                    frames.push(frm);
+                    frames.push(*frm);
                 }
             }
             if frames.is_empty() {

@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use v3_core::V3Error;
 
-pub use ddb::{DdbChunk, DdbReader, SmsFrame, SndChunk};
+pub use ddb::{DdbChunk, DdbReader, EnvelopeCurve, EprResonance, EprSource, SmsFrame, SndChunk};
 pub use ddi::{DdiChunk, DdiFile, DdiStats, PhonemeGroup, PhoneticDictionary, UnitPartMeta};
 pub use vvd::VvdMetadata;
 

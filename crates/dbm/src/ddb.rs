@@ -2,7 +2,7 @@
 //!
 //! `FRM2` encodes a `CSMSFrame` (Sinusoidal Modeling Synthesis frame: harmonic
 //! frequencies in Hz, harmonic magnitudes in dB, harmonic phases in radians,
-//! fundamental F0 in Hz, plus optional residual spectrum and EpR envelopes).
+//! fundamental F0 in Hz, plus embedded EpR resonances `RESO` and spectral envelopes `ENV `).
 //! `SND ` encodes raw 16-bit signed mono PCM samples (typically 44.1 kHz).
 
 use std::fs::File;
@@ -10,7 +10,56 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use v3_core::V3Error;
 
-/// Decoded `FRM2` (`CSMSFrame`) harmonic + fundamental record.
+/// A single EpR resonance `(center_freq_hz, gain_db, bandwidth_hz)` inside `FRM2`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EprResonance {
+    pub freq_hz: f64,
+    pub gain_db: f64,
+    pub bandwidth_hz: f64,
+}
+
+/// EpR glottal excitation source model stored in `FRM2` (`mask_lo & 0x0040_0000`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EprSource {
+    pub gain_db: f32,
+    pub slope_db: f32,
+    pub slope_exp: f32,
+    pub resonances: Vec<EprResonance>,
+}
+
+/// Decoded `CEnvelope` (`ENV `) breakpoint curve `(x_norm_0_to_1, y_value)`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EnvelopeCurve {
+    pub flags: u32,
+    pub min_val: f32,
+    pub max_val: f32,
+    pub points: Vec<(f32, f32)>,
+}
+
+impl EnvelopeCurve {
+    /// Evaluate the curve at normalized position `x` in `[0.0, 1.0]` via linear interpolation.
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        let x = x.clamp(0.0, 1.0);
+        if x <= self.points[0].0 {
+            return self.points[0].1;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x >= last.0 {
+            return last.1;
+        }
+        let idx = self.points.partition_point(|&(px, _)| px < x);
+        let hi = self.points[idx];
+        let lo = self.points[idx.saturating_sub(1)];
+        let span = (hi.0 - lo.0).max(1e-6);
+        let t = ((x - lo.0) / span).clamp(0.0, 1.0);
+        lo.1 + (hi.1 - lo.1) * t
+    }
+}
+
+/// Decoded `FRM2` (`CSMSFrame`) harmonic, fundamental, EpR resonance, and envelope record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmsFrame {
     pub chunk_size: u32,
@@ -24,6 +73,14 @@ pub struct SmsFrame {
     pub residual_amps: Vec<f32>,
     pub residual_phases: Vec<f32>,
     pub f0_hz: Option<f32>,
+    /// Embedded `ENV ` #1 (`mask_hi & 0x20`).
+    pub env_1: Option<EnvelopeCurve>,
+    /// EpR vocal-tract resonances (`mask_lo & 0x0020_0000`).
+    pub vocal_tract_resonances: Vec<EprResonance>,
+    /// EpR glottal source parameters & resonances (`mask_lo & 0x0040_0000`).
+    pub epr_source: Option<EprSource>,
+    /// Embedded `ENV ` #2 (`mask_lo & 0x0080_0000`) — high-res EpR differential spectral envelope.
+    pub epr_diff_env: Option<EnvelopeCurve>,
 }
 
 impl SmsFrame {
@@ -190,6 +247,7 @@ impl SmsFrame {
         // Bit 9: fundamental frequency F0 (Hz if bit 31 clear, cents rel 440 Hz if bit 31 set)
         let f0_hz = if (mask_lo & 0x200) != 0 && pos + 4 <= data.len() {
             let raw = read_f32(data, pos)?;
+            pos += 4;
             if (mask_lo & 0x8000_0000) != 0 {
                 Some((440.0 * 2.0_f64.powf(f64::from(raw) / 1200.0)) as f32)
             } else {
@@ -198,6 +256,89 @@ impl SmsFrame {
         } else {
             None
         };
+
+        // Skip optional scalar fields between F0 and EpR/ENV blocks matching CSMSFrame::Read.
+        if (mask_lo & 0x0010_0000) != 0 && pos + 4 <= data.len() {
+            pos += 4;
+        }
+        if (mask_lo & 0x0400) != 0 && pos + 4 <= data.len() {
+            pos += 4;
+        }
+        if (mask_lo & 0x0800) != 0 && pos + 4 <= data.len() {
+            pos += 4;
+        }
+        if (mask_lo & 0x1000) != 0 && pos + 4 <= data.len() {
+            pos += 4;
+        }
+        if (mask_hi & 0x08) != 0 && pos + 0x34 <= data.len() {
+            pos += 0x34;
+        }
+
+        // Optional ENV_1 (mask_hi & 0x20)
+        let mut env_1 = None;
+        if (mask_hi & 0x20) != 0 && pos + 8 <= data.len() && &data[pos..pos + 4] == b"ENV " {
+            let (curve, next_pos) = parse_env_chunk(data, pos)?;
+            env_1 = Some(curve);
+            pos = next_pos;
+        }
+
+        // Optional RESO_1: vocal tract EpR resonances (mask_lo & 0x0020_0000)
+        let mut vocal_tract_resonances = Vec::new();
+        if (mask_lo & 0x0020_0000) != 0 && pos + 4 <= data.len() {
+            let n_r1 = read_i32(data, pos)?;
+            pos += 4;
+            if n_r1 > 0 && pos + (n_r1 as usize) * 24 <= data.len() {
+                vocal_tract_resonances.reserve(n_r1 as usize);
+                for _ in 0..n_r1 {
+                    let freq_hz = read_f64(data, pos)?;
+                    let gain_db = read_f64(data, pos + 8)?;
+                    let bandwidth_hz = read_f64(data, pos + 16)?;
+                    pos += 24;
+                    vocal_tract_resonances.push(EprResonance {
+                        freq_hz,
+                        gain_db,
+                        bandwidth_hz,
+                    });
+                }
+            }
+        }
+
+        // Optional RESO_2: glottal source model (mask_lo & 0x0040_0000)
+        let mut epr_source = None;
+        if (mask_lo & 0x0040_0000) != 0 && pos + 16 <= data.len() {
+            let gain_db = read_f32(data, pos)?;
+            let slope_db = read_f32(data, pos + 4)?;
+            let slope_exp = read_f32(data, pos + 8)?;
+            let n_r2 = read_i32(data, pos + 12)?;
+            if (0..=32).contains(&n_r2) && pos + 16 + (n_r2 as usize) * 24 <= data.len() {
+                pos += 16;
+                let mut resonances = Vec::with_capacity(n_r2 as usize);
+                for _ in 0..n_r2 {
+                    let freq_hz = read_f64(data, pos)?;
+                    let r_gain = read_f64(data, pos + 8)?;
+                    let bw = read_f64(data, pos + 16)?;
+                    pos += 24;
+                    resonances.push(EprResonance {
+                        freq_hz,
+                        gain_db: r_gain,
+                        bandwidth_hz: bw,
+                    });
+                }
+                epr_source = Some(EprSource {
+                    gain_db,
+                    slope_db,
+                    slope_exp,
+                    resonances,
+                });
+            }
+        }
+
+        // Optional ENV_2: high-res EpR differential spectral envelope (mask_lo & 0x0080_0000)
+        let mut epr_diff_env = None;
+        if (mask_lo & 0x0080_0000) != 0 && pos + 8 <= data.len() && &data[pos..pos + 4] == b"ENV " {
+            let (curve, _next_pos) = parse_env_chunk(data, pos)?;
+            epr_diff_env = Some(curve);
+        }
 
         Ok(Self {
             chunk_size,
@@ -211,8 +352,120 @@ impl SmsFrame {
             residual_amps,
             residual_phases,
             f0_hz,
+            env_1,
+            vocal_tract_resonances,
+            epr_source,
+            epr_diff_env,
         })
     }
+}
+
+fn parse_env_chunk(data: &[u8], start: usize) -> Result<(EnvelopeCurve, usize), V3Error> {
+    if start + 28 > data.len() || &data[start..start + 4] != b"ENV " {
+        return Err(V3Error::InvalidFormat("invalid ENV  sub-chunk".into()));
+    }
+    let chunk_size = read_u32(data, start + 4)? as usize;
+    let end = start + chunk_size;
+    if chunk_size < 28 || end > data.len() {
+        return Err(V3Error::InvalidFormat("truncated ENV  sub-chunk".into()));
+    }
+    let flags = read_u32(data, start + 8)?;
+    let payload_len = read_u32(data, start + 12)? as usize;
+    let min_val = read_f32(data, start + 16)?;
+    let max_val = read_f32(data, start + 20)?;
+    let _extra = read_f32(data, start + 24)?;
+    let payload_start = start + 28;
+    let payload = slice(data, payload_start, payload_len.min(end - payload_start))?;
+
+    let mut points = Vec::new();
+    let is_xy = (flags & 0x0080_0000) != 0;
+    let quant_mode = if (flags & 0x0020_0000) != 0 {
+        1
+    } else if (flags & 0x0040_0000) != 0 {
+        2
+    } else {
+        0
+    };
+
+    if is_xy {
+        if (flags & 3) == 1 {
+            // Constant envelope
+            let y = match quant_mode {
+                2 if payload.len() >= 2 => {
+                    let v = u16::from_le_bytes([payload[0], payload[1]]);
+                    min_val + (max_val - min_val) * (f32::from(v) / 65535.0)
+                }
+                1 if !payload.is_empty() => {
+                    min_val + (max_val - min_val) * (f32::from(payload[0]) / 255.0)
+                }
+                _ if payload.len() >= 4 => read_f32(payload, 0)?,
+                _ => 0.0,
+            };
+            points.push((0.0, y));
+            points.push((1.0, y));
+        } else {
+            match quant_mode {
+                2 => {
+                    let n = payload.len() / 4;
+                    points.reserve(n);
+                    for i in 0..n {
+                        let x = u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]);
+                        let y = u16::from_le_bytes([
+                            payload[2 * n + 2 * i],
+                            payload[2 * n + 2 * i + 1],
+                        ]);
+                        points.push((
+                            f32::from(x) / 65535.0,
+                            min_val + (max_val - min_val) * (f32::from(y) / 65535.0),
+                        ));
+                    }
+                }
+                1 => {
+                    let n = payload.len() / 3;
+                    points.reserve(n);
+                    for i in 0..n {
+                        let x = u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]);
+                        let y = payload[2 * n + i];
+                        points.push((
+                            f32::from(x) / 65535.0,
+                            min_val + (max_val - min_val) * (f32::from(y) / 255.0),
+                        ));
+                    }
+                }
+                _ => {
+                    let n = payload.len() / 8;
+                    points.reserve(n);
+                    for i in 0..n {
+                        let x = read_f32(payload, i * 8)?;
+                        let y = read_f32(payload, i * 8 + 4)?;
+                        points.push((x, y));
+                    }
+                }
+            }
+        }
+    } else {
+        let n = payload.len() / 4;
+        points.reserve(n);
+        for i in 0..n {
+            let x = if n > 1 {
+                (i as f32) / ((n - 1) as f32)
+            } else {
+                0.0
+            };
+            let y = read_f32(payload, i * 4)?;
+            points.push((x, y));
+        }
+    }
+
+    Ok((
+        EnvelopeCurve {
+            flags,
+            min_val,
+            max_val,
+            points,
+        },
+        end,
+    ))
 }
 
 /// Decoded `SND ` raw 16-bit PCM chunk inside `.ddb`.
@@ -250,7 +503,7 @@ impl SndChunk {
 /// Any top-level chunk read from a `.ddb` file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DdbChunk {
-    Frm2(SmsFrame),
+    Frm2(Box<SmsFrame>),
     Snd(SndChunk),
     Unknown { tag: [u8; 4], size: u32 },
 }
@@ -300,7 +553,7 @@ impl DdbReader {
         self.file.read_exact(&mut buf[8..])?;
 
         match &tag {
-            b"FRM2" | b"FRM " => Ok(DdbChunk::Frm2(SmsFrame::parse(&buf)?)),
+            b"FRM2" | b"FRM " => Ok(DdbChunk::Frm2(Box::new(SmsFrame::parse(&buf)?))),
             b"SND " => Ok(DdbChunk::Snd(SndChunk::parse(&buf)?)),
             _ => Ok(DdbChunk::Unknown { tag, size }),
         }

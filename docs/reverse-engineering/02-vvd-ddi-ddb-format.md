@@ -119,8 +119,10 @@ Key `mask_lo` / `mask_hi` fields parsed in order:
 - `mask_lo & 0x30 != 0`: residual spectrum magnitudes and phases (`i32 n_res` + arrays)
 - `mask_lo & 0x40 != 0`: optional inline waveform (`i32 n_wav` + `n_wav × i16`)
 - `mask_lo & 0x200 != 0`: **`f32 f0_hz`** — fundamental frequency in Hz (or cents relative to 440 Hz if bit `31` is set)
-- `mask_hi & 0x20 != 0`: embedded `CEnvelope` (`ENV `) spectral/residual envelope
-- `mask_lo & 0x00e0_0000`: EpR resonance (`RESO`) and vocal-tract modeling arrays
+- `mask_hi & 0x20 != 0`: embedded `CEnvelope` (`ENV `) #1 (`92` XY float pairs in `IA.ddb`)
+- `mask_lo & 0x0020_0000 != 0`: `RESO_1` — `i32 count` + `count × (f64 freq_hz, f64 gain_db, f64 bandwidth_hz)` (**EpR vocal-tract resonances**, e.g. 22 resonances including F1/F2/F3/singer's formant)
+- `mask_lo & 0x0040_0000 != 0`: `RESO_2` — EpR glottal excitation source (`f32 gain_db, f32 slope_db, f32 slope_exp, i32 count` + `count × (f64, f64, f64)`)
+- `mask_lo & 0x0080_0000 != 0`: embedded `CEnvelope` (`ENV `) #2 (`736` XY float pairs spanning `0..Nyquist` — **high-resolution EpR differential spectral envelope**, terminating at exact chunk EOF!)
 
 ### 3.2 `SND ` (Raw PCM Waveform Segment)
 

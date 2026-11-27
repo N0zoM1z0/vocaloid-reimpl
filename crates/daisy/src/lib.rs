@@ -4,6 +4,7 @@
 //! (`CxDaisyMidiFile::EncodeMusicalPart` -> `CDaisyMidiBuffer` + `tagSequenceTimeMap`).
 
 use v3_core::{ControlKind, MidiNote, NoteStyle, TempoEvent, Tick};
+use v3_g2p::{JapanesePhonemizer, Phonemizer};
 use v3_vsqx::{MusicalPart, VsqxProject};
 
 /// Timestamped synthesis event consumed by the DSE engine.
@@ -126,17 +127,24 @@ pub fn compile_musical_part(
         });
     }
 
+    let g2p = JapanesePhonemizer;
     for note in &part.notes {
         let abs_start = part.pos_tick + note.tick;
         let abs_end = abs_start + note.duration;
         let start_ms = tmap.tick_to_ms(abs_start);
         let end_ms = tmap.tick_to_ms(abs_end);
+        let phonemes = if note.phonemes.trim().is_empty() {
+            g2p.lyric_to_phoneme(&note.lyric)
+                .unwrap_or_else(|| g2p.default_phoneme().to_string())
+        } else {
+            note.phonemes.clone()
+        };
         events.push(DaisyEvent::NoteOn {
             time_ms: start_ms,
             duration_ms: (end_ms - start_ms).max(1.0),
             note: note.note,
             velocity: note.velocity,
-            phonemes: note.phonemes.clone(),
+            phonemes,
             style: note.style.clone(),
         });
     }

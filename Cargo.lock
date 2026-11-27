@@ -23,6 +23,7 @@ name = "v3-daisy"
 version = "0.1.0"
 dependencies = [
  "v3-core",
+ "v3-g2p",
  "v3-vsqx",
 ]
 

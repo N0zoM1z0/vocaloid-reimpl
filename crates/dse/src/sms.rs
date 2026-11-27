@@ -205,12 +205,16 @@ impl SmsSynthesizer {
                 None => (0, 0.0, 0),
             };
 
+            // Compensate ~2-hop (11.6ms) linear-interpolation + attack centroid latency to align
+            // tightly to VOCALOID3's exact note onset timeline.
+            let aligned_start = start_frame.saturating_sub(2);
+            let aligned_end = end_frame.saturating_sub(2).max(aligned_start + 2);
             let onset_frame = if idx > 0 {
-                start_frame
+                aligned_start
                     .saturating_sub(pre_onset)
                     .max(prev_end_frame.saturating_sub(6))
             } else {
-                start_frame.saturating_sub(pre_onset)
+                aligned_start.saturating_sub(pre_onset)
             };
 
             // Equalize sustain unit level against attack tail so ARTp -> STAp never jumps in loudness.
@@ -237,9 +241,9 @@ impl SmsSynthesizer {
             let release_frames = if followed_by_rest { 4 } else { 0 };
 
             planned.push(PlannedNote {
-                start_frame,
+                start_frame: aligned_start,
                 onset_frame,
-                end_frame,
+                end_frame: aligned_end,
                 base_f0_hz: base_f0,
                 velocity: *vel,
                 style: style.clone(),
@@ -253,7 +257,7 @@ impl SmsSynthesizer {
             });
 
             prev_vowel = vowel;
-            prev_end_frame = end_frame;
+            prev_end_frame = aligned_end;
         }
 
         let max_note_end = planned
@@ -359,14 +363,14 @@ impl SmsSynthesizer {
                     let rlen = note.release_frames.max(1);
                     (1.0 - ((rpos as f64 + 0.5) / (rlen as f64))).max(0.0)
                 } else {
-                    let atk_boost = if rel_frame < 6 {
-                        0.65 + 0.35 * ((rel_frame as f64 + 1.0) / 6.0)
-                            * (0.90 + 0.20 * (f64::from(note.style.accent) / 100.0))
+                    let atk_boost = if rel_frame < 2 {
+                        0.75 + 0.25 * ((rel_frame as f64 + 1.0) / 2.0)
+                            * (0.92 + 0.16 * (f64::from(note.style.accent) / 100.0))
                     } else {
                         1.0
                     };
                     // Subtle vocal phrasing taper toward end of sustained note.
-                    let decay_amt = (f64::from(note.style.decay) / 100.0) * 0.22;
+                    let decay_amt = (f64::from(note.style.decay) / 100.0) * 0.20;
                     let dec_mul = 1.0 - decay_amt * note_progress.clamp(0.0, 1.0);
                     atk_boost * dec_mul
                 };
@@ -641,10 +645,10 @@ fn eval_envelope_db(harmonics: &[(f32, f32, f32)], query_hz: f64) -> Option<f64>
 
 fn timbre_db_offset(freq_hz: f64, timbre: &TimbreParams) -> f64 {
     let mut db = 0.0_f64;
-    // Natural glottal/radiation high-frequency roll-off matching DSE3's spectral balance above 2.5 kHz.
-    if freq_hz > 2500.0 {
-        let oct = (freq_hz / 2500.0).log2().min(3.0);
-        db -= 4.5 * oct;
+    // Gentle anti-sibilance shelf above 6 kHz only (FRM2 already encodes true glottal slope).
+    if freq_hz > 6000.0 {
+        let oct = (freq_hz / 6000.0).log2().min(2.0);
+        db -= 2.0 * oct;
     }
     // BRI: spectral tilt above 1 kHz (-8..+8 dB at 8 kHz).
     if freq_hz > 1000.0 {
@@ -663,6 +667,26 @@ fn timbre_db_offset(freq_hz: f64, timbre: &TimbreParams) -> f64 {
         db -= closed * 3.5 * oct;
     }
     db
+}
+
+/// Evaluate Yamaha's EpR continuous vocal-tract + excitation envelope (in dB) at `freq_hz`.
+fn eval_epr_envelope_db(frame: &SmsFrame, freq_hz: f64) -> Option<f64> {
+    let src = frame.epr_source.as_ref()?;
+    let mut db = f64::from(src.gain_db)
+        + f64::from(src.slope_db) * ((f64::from(src.slope_exp) * freq_hz).exp() - 1.0);
+    for r in frame
+        .vocal_tract_resonances
+        .iter()
+        .chain(src.resonances.iter())
+    {
+        let half_bw = (r.bandwidth_hz * 0.5).max(1.0);
+        let x = (freq_hz - r.freq_hz) / half_bw;
+        db += r.gain_db * (-0.5 * x * x).exp();
+    }
+    if let Some(diff) = &frame.epr_diff_env {
+        db += f64::from(diff.eval((freq_hz / 22_050.0) as f32));
+    }
+    Some(db)
 }
 
 fn fill_harmonics_from_frame(
@@ -685,6 +709,12 @@ fn fill_harmonics_from_frame(
     let energy_scale = (target_f0_hz / src_f0.max(50.0)).clamp(0.4, 2.5).sqrt();
     // GEN warps the formant lookup frequency.
     let gen_warp = 2.0_f64.powf((timbre.gender - 64.0) * 0.005);
+    // Blend EpR continuous formant model when source F0 is high (sparse harmonics) or shifted down.
+    let epr_weight = if frame.epr_source.is_some() && src_f0 > 400.0 {
+        0.25
+    } else {
+        0.0
+    };
 
     for k in 0..MAX_HARMONICS {
         let freq = ((k + 1) as f64) * target_f0_hz;
@@ -693,8 +723,20 @@ fn fill_harmonics_from_frame(
         }
         out_freqs[k] = freq;
         let lookup_hz = freq * gen_warp;
-        if let Some(base_db) = eval_envelope_db(&harmonics, lookup_hz) {
-            let db = base_db + timbre_db_offset(freq, timbre);
+        let harm_db = eval_envelope_db(&harmonics, lookup_hz);
+        let base_db = match (harm_db, epr_weight > 0.0) {
+            (Some(hdb), true) => {
+                if let Some(edb) = eval_epr_envelope_db(frame, lookup_hz) {
+                    Some(hdb * (1.0 - epr_weight) + edb * epr_weight)
+                } else {
+                    Some(hdb)
+                }
+            }
+            (Some(hdb), false) => Some(hdb),
+            (None, _) => eval_epr_envelope_db(frame, lookup_hz),
+        };
+        if let Some(bdb) = base_db {
+            let db = bdb + timbre_db_offset(freq, timbre);
             if db > -95.0 {
                 let lin = 10.0_f64.powf(db / 20.0);
                 out_amps[k] = lin * energy_scale * HARMONIC_GAIN * gain;
